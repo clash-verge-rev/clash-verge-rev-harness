@@ -18,6 +18,7 @@ import {
   toolRoot,
   harnessHash,
   automation,
+  webdriverAutomation,
 } from './project.mjs'
 
 import { startDisplay, virtualDisplayContract } from './display.mjs'
@@ -131,10 +132,12 @@ const webcontentBinary = realpathSync(
   '/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent',
 )
 const build = JSON.parse(readFileSync(`${binary}.json`))
+const automationIdentity = webdriverAutomation(build)
 if (hash(readFileSync(binary)) !== build.binarySha256)
   throw new Error('Binary does not match build manifest')
 if (
   build.identityVersion !== 2 ||
+  !automationIdentity ||
   build.buildInputs?.before?.sha256 !== build.buildInputs?.after?.sha256 ||
   !build.buildInputs?.before?.packages?.length
 )
@@ -189,8 +192,7 @@ const report = {
       values.scenario === 'traffic'
         ? 'deterministic-v1, 5Hz, no prefill, append boundary, default bezier, blur pause false'
         : 'deterministic-v2, no prefill, fixture source, bounded history, connection turnover every 10 snapshots',
-    automation:
-      'wdio plugin 1.5.1; 20Hz macOS runloop pump plus one fixed async WebDriver observation/second',
+    automation: automationIdentity,
   },
   runs: [],
 }

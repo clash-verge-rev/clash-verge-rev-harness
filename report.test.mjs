@@ -34,9 +34,10 @@ import {
   captureBuildInputs,
   captureGeneratedOutputs,
   rootBuildOutput,
+  webdriverPlugin,
 } from './build-inputs.mjs'
 import { workload } from './workload.mjs'
-import { hash, gitHead } from './project.mjs'
+import { hash, gitHead, webdriverAutomation } from './project.mjs'
 import {
   captureIsolation,
   isolationBaseline,
@@ -146,6 +147,8 @@ const isolationSnapshot = {
   proxy: { value: 'a'.repeat(64) },
   dns: { value: 'b'.repeat(64) },
 }
+const webdriver =
+  '1.5.1 (registry+https://github.com/rust-lang/crates.io-index)'
 const baseline = {
   schema: SCHEMA,
   lifecycle: { status: 'complete' },
@@ -179,6 +182,7 @@ const baseline = {
   harnessSha256: 'fixture-harness',
   build: {
     identityVersion: 2,
+    webdriver,
     buildInputs: {
       before: { sha256: 'inputs', packages: ['fixture'] },
       after: { sha256: 'inputs' },
@@ -233,7 +237,7 @@ const baseline = {
     powerSource: 'AC',
     webkit: 'fixture-webkit',
     replay: 'fixture-5Hz',
-    automation: 'fixture-wdio',
+    automation: webdriverAutomation({ webdriver }),
     buildEnvironment: {},
   },
   runs: Array.from({ length: 3 }, (_, i) => ({
@@ -246,6 +250,32 @@ const baseline = {
     })),
   })),
 }
+test('WebDriver reports bind the built crate and reject source drift', () => {
+  const packages = [
+    { id: 'unused', name: 'tauri-plugin-wdio-webdriver', version: '1.5.1' },
+    {
+      id: 'built',
+      name: 'tauri-plugin-wdio-webdriver',
+      version: '2.0.0-next.0',
+      source: 'git+https://example.org/webdriver#abc',
+    },
+  ]
+  const graph = { metadata: { packages } }
+  const execution = { buildScriptOutputs: [{ packageId: 'built' }] }
+  assert.equal(
+    webdriverPlugin(graph, execution, []),
+    '2.0.0-next.0 (git+https://example.org/webdriver#abc)',
+  )
+  assert.throws(() => webdriverPlugin(graph, { buildScriptOutputs: [] }, []))
+
+  const changed = structuredClone(baseline)
+  changed.build.webdriver = '1.5.1 (git+https://example.org/webdriver#def)'
+  assert.equal(compare(baseline, changed).verdict, 'invalid')
+  changed.contract.automation = webdriverAutomation(changed.build)
+  assert.equal(compare(baseline, changed).verdict, 'incomparable')
+  delete changed.build.webdriver
+  assert.equal(compare(baseline, changed).verdict, 'invalid')
+})
 test('quantiles, CPU units, first observation and PID reuse', () => {
   assert.equal(quantile([0, 10, 20], 0.95), 19)
   assert.equal(delta(undefined, rows[0]), null)

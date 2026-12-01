@@ -54,6 +54,11 @@ export function harnessHash() {
   )
 }
 
+export function webdriverAutomation(build) {
+  if (typeof build?.webdriver !== 'string' || !build.webdriver.trim()) return
+  return `wdio plugin ${build.webdriver}; 20Hz macOS runloop pump plus one fixed async WebDriver observation/second`
+}
+
 export function gitHead(root) {
   const run = (args) => spawnSync('git', args, { cwd: root, encoding: 'utf8' })
   const head = run(['rev-parse', '--verify', '--quiet', 'HEAD'])

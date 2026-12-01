@@ -97,6 +97,25 @@ export function cargoMetadata(project, packageName, features, paths) {
     ),
   }
 }
+export function webdriverPlugin(graph, execution, inputs) {
+  const built = new Set(
+    execution.buildScriptOutputs.map(({ packageId }) => packageId),
+  )
+  const plugins = graph.metadata.packages.filter(
+    (pkg) => pkg.name === 'tauri-plugin-wdio-webdriver' && built.has(pkg.id),
+  )
+  if (plugins.length !== 1)
+    throw new Error('Expected one built WDIO plugin in the Cargo graph')
+  const [plugin] = plugins
+  const source =
+    plugin.source ??
+    inputs.find(
+      ({ root }) => root === realpathSync(dirname(plugin.manifest_path)),
+    )?.sha256
+  if (!source)
+    throw new Error('Missing source identity for the built WDIO plugin')
+  return `${plugin.version} (${source})`
+}
 export function treeIdentity(root, excluded = []) {
   root = realpathSync(root)
   const files = []

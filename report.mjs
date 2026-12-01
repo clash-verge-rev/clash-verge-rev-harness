@@ -1,13 +1,13 @@
 import { isDeepStrictEqual } from 'node:util'
 
 import { workload } from './workload.mjs'
-import { hash } from './project.mjs'
+import { hash, webdriverAutomation } from './project.mjs'
 import { validDisplayObservation, validDisplayReport } from './display.mjs'
 import { validIsolation } from './isolation.mjs'
 
 import { validEligibility } from './host.mjs'
 
-export const SCHEMA = 'webview-replay-v9'
+export const SCHEMA = 'webview-replay-v11'
 export const phases = ['foreground', 'hidden', 'restored']
 export const roles = ['webview', 'main']
 export const quantile = (values, p) => {
@@ -203,6 +203,7 @@ export function compare(a, b, threshold = null, adapterReview = null) {
     x.lifecycle?.status === 'complete' &&
     x.measurementLeaseReleased === true &&
     x.build?.identityVersion === 2 &&
+    x.contract?.automation === webdriverAutomation(x.build) &&
     x.build.buildInputs?.before?.packages?.length > 0 &&
     x.build.buildInputs.before.sha256 === x.build.buildInputs.after?.sha256 &&
     x.contract.samplingSchedule === 'absolute-one-second-slots-v1' &&

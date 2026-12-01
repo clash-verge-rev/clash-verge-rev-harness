@@ -107,7 +107,9 @@ must match the generated copies. The input-identity method participates in build
 settings comparison. Keep this checkout stable and exclusive against other Tauri
 configuration builds while building; this is not a general concurrent-build lock.
 Each run hashes the external measurement implementation, package manifest and
-pnpm lockfile, and records installed automation package versions. Build manifests
+pnpm lockfile, and records installed automation package versions. The report
+binds its WebDriver version and source to the Rust crate selected by the native
+build. Rebuild binaries whose manifests lack that identity. Build manifests
 fingerprint both repositories,
 including dirty, untracked and ignored native inputs; an unborn tool repository
 is supported. Dirty candidates need no commit, submodule or dedicated hash lock.
@@ -119,7 +121,7 @@ Output directories must be new and Git ignored; use `target/perf/`. JSON/CSV kee
 raw process samples, observations, phase markers, attribution and cleanup evidence.
 `summary.json` and `report.md` provide distributions by independent run, phase and
 process role. Failed runs exit nonzero and retain their evidence. The explicit
-`webview-replay-v9` schema rejects older reports instead of silently migrating them.
+`webview-replay-v11` schema rejects older reports instead of silently migrating them.
 
 ## Performance Sample Eligibility
 
@@ -293,7 +295,7 @@ and restart check: input must remain unchanged for 2.1 seconds and at least two
 new envelopes plus a content mutation must appear after restart. This checks
 source recovery, not unmount cleanup, allocator release, or retained-heap recovery.
 
-Reports use `webview-replay-v9`; old reports are rejected rather than silently
+Reports use `webview-replay-v11`; old reports are rejected rather than silently
 compared. For traffic, `worker`, `draw`, and `pixelsSha256` retain Worker timestamp,
 Canvas draw timestamp, and Canvas pixel meanings. For Logs/Connections those
 legacy field names respectively contain receiver timestamp, DOM mutation

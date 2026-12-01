@@ -12,6 +12,7 @@ import {
   nativeBuild,
   privateBuild,
   treeIdentity,
+  webdriverPlugin,
 } from './build-inputs.mjs'
 import { hash, projectRoot, toolRoot, gitHead } from './project.mjs'
 const { values } = parseArgs({
@@ -114,6 +115,7 @@ if (before.sha256 !== after.sha256 || toolBefore.sha256 !== toolAfter.sha256)
     'Candidate, local dependency, build configuration or harness changed during build; refuse manifest',
   )
 const rootOutDir = rootBuildOutput(execution, graph.packageId)
+const webdriver = webdriverPlugin(graph, execution, before.inputs)
 const consumedOutputs = captureGeneratedOutputs(
   ['acl-manifests.json', 'capabilities.json'].map((name) =>
     resolve(rootOutDir, name),
@@ -148,6 +150,7 @@ writeFileSync(
   JSON.stringify(
     {
       identityVersion: 2,
+      webdriver,
       project,
       head: gitHead(project),
       dirty: command('git', ['status', '--porcelain']),
