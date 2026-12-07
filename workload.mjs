@@ -1,12 +1,16 @@
-export const scenarios = ['traffic', 'logs', 'connections']
+export const scenarios = ['traffic', 'logs', 'connections', 'proxy', 'home']
 export const layers = ['page', 'component', 'dom']
 export function workload(scenario, layer, profile = 'steady') {
   if (
     !scenarios.includes(scenario) ||
     !layers.includes(layer) ||
     !['steady', 'burst'].includes(profile) ||
-    (scenario === 'traffic' && (layer !== 'component' || profile !== 'steady'))
+    (scenario === 'traffic' &&
+      (layer !== 'component' || profile !== 'steady')) ||
+    (scenario === 'home' && (layer !== 'page' || profile !== 'steady'))
   )
+    throw new Error('Unsupported scenario/layer/profile')
+  if (scenario === 'proxy' && layer !== 'page')
     throw new Error('Unsupported scenario/layer/profile')
   return {
     scenario,
@@ -20,13 +24,24 @@ export function workload(scenario, layer, profile = 'steady') {
             ? 'list'
             : 'rows'
         : null,
-    replayMs: scenario === 'traffic' ? 200 : scenario === 'logs' ? 100 : 1000,
+    replayMs:
+      scenario === 'traffic' || scenario === 'home'
+        ? 200
+        : scenario === 'logs'
+          ? 100
+          : scenario === 'proxy'
+            ? 500
+            : 1000,
     transport:
       scenario === 'traffic'
         ? 'loopback-append'
-        : layer === 'page'
-          ? 'loopback-js-adapter (no native plugin IPC)'
-          : 'loopback-fixture',
+        : scenario === 'home'
+          ? 'loopback-js-adapter+invoke-mock (no native plugin IPC)'
+          : scenario === 'proxy'
+            ? 'loopback-invoke-mock (no native plugin IPC)'
+            : layer === 'page'
+              ? 'loopback-js-adapter (no native plugin IPC)'
+              : 'loopback-fixture',
     rows: scenario === 'logs' ? 1000 : scenario === 'connections' ? 100 : 0,
   }
 }
@@ -39,6 +54,7 @@ export function fixture(scenario, sequence, profile = 'steady') {
       payload: `[TCP] frame-${sequence}-${i} 127.0.0.1:42000 --> fixture-${sequence}-${i}.invalid:443 match DomainSuffix using DIRECT`,
     }))
   }
+  if (scenario === 'proxy') return { tick: sequence }
   const count = profile === 'burst' && sequence % 10 === 0 ? 300 : 100
   return {
     uploadTotal: sequence * 100000,

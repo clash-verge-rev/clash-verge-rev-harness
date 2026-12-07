@@ -262,6 +262,15 @@ The same optimized native shell and serial runner support three distinct layers:
 | `component` | Production VirtualList and LogItem, descending bounded 1000-row fixture | Production VirtualList, row view mapping and ConnectionRowItem, list layout | Fixtures bypass production subscription/state processing |
 | `dom` | 20 changing text rows | 20 changing host rows | No React or production components loaded; same Tauri WKWebView shell |
 
+`home` is a separate scenario, not a Logs/Connections layer: the production Home
+page (`src/pages/home`) is mounted page-only without the production layout and
+served by the JavaScript replay adapter with deterministic invoke fixtures. A
+5 Hz traffic replay feeds the real traffic graph Worker and Canvas while shown.
+In reports, `worker`, `draw` and `pixelsSha256` hold Canvas/Worker timestamps
+while shown, and receiver time, DOM mutation time and visible-root text hash
+while hidden. Three sockets are shown (traffic, memory, connections count) and
+zero while hidden. No Mihomo plugin IPC is measured.
+
 `traffic/component` retains the existing append → Worker → Canvas scenario and its
 200 ms source period. That period is unrelated to the deferred Logs refresh-window
 change. No production batching, refresh frequency, or IPC behavior is modified.

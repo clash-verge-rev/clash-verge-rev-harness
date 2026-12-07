@@ -191,7 +191,9 @@ const report = {
     replay:
       values.scenario === 'traffic'
         ? 'deterministic-v1, 5Hz, no prefill, append boundary, default bezier, blur pause false'
-        : 'deterministic-v2, no prefill, fixture source, bounded history, connection turnover every 10 snapshots',
+        : values.scenario === 'home'
+          ? 'deterministic-v1, 5Hz, no prefill, JS socket adapter, default bezier, blur pause false'
+          : 'deterministic-v2, no prefill, fixture source, bounded history, connection turnover every 10 snapshots',
     automation: automationIdentity,
   },
   runs: [],
@@ -332,7 +334,7 @@ try {
       const point = JSON.stringify({
         sequence,
         timestamp,
-        ...(values.scenario === 'traffic'
+        ...(values.scenario === 'traffic' || values.scenario === 'home'
           ? replayValues(sequence)
           : { payload: fixture(values.scenario, sequence, values.profile) }),
       })
@@ -416,6 +418,9 @@ try {
       const scenario =
         new URLSearchParams(location.search).get('scenario') ?? 'traffic'
       const data = document.documentElement.dataset
+      // The Home page unmounts its graph and stops its Worker while hidden.
+      const live =
+        scenario === 'traffic' || (scenario === 'home' && !document.hidden)
       return {
         ...native,
         scenario,
@@ -432,17 +437,13 @@ try {
         received: Number(document.documentElement.dataset.perfReceived),
         source: Number(document.documentElement.dataset.perfSourceTime),
         gaps: Number(document.documentElement.dataset.perfGaps),
-        worker: Number(
-          scenario === 'traffic' ? data.perfWorker : data.perfSourceTime,
-        ),
+        worker: Number(live ? data.perfWorker : data.perfSourceTime),
         points: Number(document.documentElement.dataset.perfPoints),
         lastUp: Number(document.documentElement.dataset.perfLastUp),
         lastDown: Number(document.documentElement.dataset.perfLastDown),
-        draw: Number(
-          scenario === 'traffic' ? canvas?.dataset.perfDraw : data.perfDraw,
-        ),
+        draw: Number(live ? canvas?.dataset.perfDraw : data.perfDraw),
         pixels: pixels
-          ? scenario === 'traffic'
+          ? live
             ? canvas?.toDataURL()
             : document.getElementById('root')?.textContent
           : null,
@@ -616,7 +617,9 @@ try {
           s.visible === (phase !== 'hidden'),
           `${phase}: native visibility mismatch`,
         )
-        const beforeDraw = s.draw
+        // The Home canvas is still unmounted at the first observation after
+        // `show`, so `draw` is absent and must not be treated as stale.
+        const beforeDraw = Number.isFinite(s.draw) ? s.draw : 0
         await browser.waitUntil(
           async () => {
             s = await checked('state', true)

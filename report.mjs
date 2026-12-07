@@ -172,6 +172,30 @@ export function validWorkload(s) {
           s.delivered >= 0))
     )
   }
+  if (s.scenario === 'proxy') {
+    return (
+      Number.isInteger(s.received) &&
+      s.received > 0 &&
+      s.gaps === 0 &&
+      s.layer === 'page' &&
+      s.subscriptions === 0 &&
+      Number.isInteger(s.delivered) &&
+      s.delivered >= 0
+    )
+  }
+  // The Home page shows the traffic graph while shown and, like the
+  // Connections page, unsubscribes every socket while hidden.
+  if (s.scenario === 'home') {
+    return (
+      Number.isInteger(s.received) &&
+      s.received > 0 &&
+      s.gaps === 0 &&
+      s.layer === 'page' &&
+      s.subscriptions === (s.phase === 'hidden' ? 0 : 3) &&
+      Number.isInteger(s.delivered) &&
+      s.delivered >= 0
+    )
+  }
   if (s.scenario && s.scenario !== 'traffic') return false
   const expected = replayValues(s.points)
   return (
@@ -564,7 +588,7 @@ export function markdown(report) {
   )
   lines.push(
     '',
-    'Scope: page = production page/hooks with a JavaScript transport adapter; component = production rendering components with fixtures; DOM = fixed text rows without React. Traffic retains its append-boundary Worker/Canvas path. No Mihomo Core or native Mihomo plugin IPC is measured. Hidden Connections may unsubscribe while the source continues. Shared GPU/network processes are excluded. Memory growth alone is not proof of a leak.',
+    'Scope: page = production page/hooks with a JavaScript transport adapter; component = production rendering components with fixtures; DOM = fixed text rows without React. Traffic retains its append-boundary Worker/Canvas path. No Mihomo Core or native Mihomo plugin IPC is measured. Hidden Connections may unsubscribe while the source continues; the hidden Home page unsubscribes, so its deliveries must not advance. Shared GPU/network processes are excluded. Memory growth alone is not proof of a leak.',
     '',
     'Next measurement: use WebKit CPU sampling for the highest-CPU foreground/restored phase; use Allocation/Heap captures for repeatable RSS growth. React Compiler is an untested local A/B candidate only.',
   )
@@ -598,7 +622,7 @@ function validContract(contract) {
 
 export function validDelivery(start, end, phase) {
   if (start.layer !== 'page') return true
-  return start.scenario === 'connections' && phase === 'hidden'
+  return ['connections', 'home'].includes(start.scenario) && phase === 'hidden'
     ? end.delivered === start.delivered
     : end.delivered > start.delivered
 }

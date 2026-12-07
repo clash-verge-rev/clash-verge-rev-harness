@@ -23,6 +23,7 @@ import {
   replayValues,
   SCHEMA,
   validVisibility,
+  validDelivery,
 } from './report.mjs'
 import {
   buildProcesses,
@@ -341,6 +342,19 @@ test('report schema: A/A, failed, incomparable and corrupt samples', () => {
   assert.equal(validWorkload({ ...delayed, points: 98 }), false)
   assert.equal(validWorkload({ ...delayed, received: 157 }), false)
   assert.equal(validWorkload({ ...delayed, lastDown: 660000 }), false)
+  const proxyPage = {
+    scenario: 'proxy',
+    layer: 'page',
+    phase: 'foreground',
+    received: 40,
+    gaps: 0,
+    subscriptions: 0,
+    delivered: 0,
+  }
+  assert.equal(validWorkload(proxyPage), true)
+  assert.equal(validWorkload({ ...proxyPage, gaps: 1 }), false)
+  assert.equal(validWorkload({ ...proxyPage, subscriptions: 2 }), false)
+  assert.equal(validWorkload({ ...proxyPage, layer: 'component' }), false)
   const missedAnchor = structuredClone(baseline)
   missedAnchor.runs[0].marks[1].received++
   assert.equal(compare(baseline, missedAnchor).verdict, 'invalid')
@@ -445,6 +459,53 @@ test('report schema: A/A, failed, incomparable and corrupt samples', () => {
     compare(baseline, noisy, 5).metrics['foreground/webview/cpuMean'].verdict,
     'inconclusive',
   )
+})
+test('home replays the traffic source and unsubscribes while hidden', () => {
+  assert.deepEqual(workload('home', 'page'), {
+    scenario: 'home',
+    layer: 'page',
+    profile: 'steady',
+    layout: null,
+    replayMs: 200,
+    transport: 'loopback-js-adapter+invoke-mock (no native plugin IPC)',
+    rows: 0,
+  })
+  assert.throws(() => workload('home', 'component'))
+  assert.throws(() => workload('home', 'page', 'burst'))
+  const shown = {
+    scenario: 'home',
+    layer: 'page',
+    phase: 'foreground',
+    received: 40,
+    gaps: 0,
+    subscriptions: 3,
+    delivered: 70,
+  }
+  const hidden = { ...shown, phase: 'hidden', subscriptions: 0 }
+  const restored = { ...shown, phase: 'restored' }
+  assert.equal(validWorkload(shown), true)
+  assert.equal(validWorkload(hidden), true)
+  assert.equal(validWorkload(restored), true)
+  assert.equal(validWorkload({ ...shown, subscriptions: 0 }), false)
+  assert.equal(validWorkload({ ...shown, subscriptions: 4 }), false)
+  assert.equal(validWorkload({ ...hidden, subscriptions: 3 }), false)
+  assert.equal(validWorkload({ ...restored, subscriptions: 0 }), false)
+  for (const change of [
+    { gaps: 1 },
+    { received: 0 },
+    { layer: 'component' },
+    { delivered: 1.5 },
+  ]) {
+    assert.equal(validWorkload({ ...shown, ...change }), false)
+  }
+  const mark = { scenario: 'home', layer: 'page', delivered: 10 }
+  assert.equal(validDelivery(mark, { ...mark, delivered: 10 }, 'hidden'), true)
+  assert.equal(validDelivery(mark, { ...mark, delivered: 11 }, 'hidden'), false)
+  assert.equal(
+    validDelivery(mark, { ...mark, delivered: 11 }, 'restored'),
+    true,
+  )
+  assert.equal(validDelivery(mark, mark, 'restored'), false)
 })
 test('macOS collector agrees with process.cpuUsage on a busy owned process', {
   skip: process.platform !== 'darwin',
