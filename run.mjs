@@ -22,7 +22,12 @@ import {
   webdriverAutomation,
 } from './project.mjs'
 
-import { startDisplay, virtualDisplayContract } from './display.mjs'
+import {
+  startOwnedDisplay,
+  virtualDisplayContract,
+  defaultDisplay,
+  displayModes,
+} from './display.mjs'
 import { createArtifacts } from './artifacts.mjs'
 import {
   captureIsolation,
@@ -62,7 +67,7 @@ const { values } = parseArgs({
   args: process.argv.slice(2).filter((v) => v !== '--'),
   options: {
     project: { type: 'string' },
-    display: { type: 'string', default: 'physical' },
+    display: { type: 'string', default: defaultDisplay },
     'capture-smoke': { type: 'boolean', default: false },
     output: { type: 'string', default: `target/perf/runs/${Date.now()}` },
     binary: { type: 'string', default: 'target/perf/build/clash-verge' },
@@ -89,7 +94,7 @@ const seconds = Number(values.seconds),
   attempts = Number(values.attempts)
 const workloadContract = workload(values.scenario, values.layer, values.profile)
 const { replayMs } = workloadContract
-if (!['physical', 'virtual'].includes(values.display))
+if (!displayModes.includes(values.display))
   throw new Error('Unknown display mode')
 if (!['default', 'diagnostic-malloc'].includes(values.allocator))
   throw new Error('Unknown allocator')
@@ -280,6 +285,7 @@ const header = {
   startedAt: new Date(started).toISOString(),
   scenario: `${values.scenario}/${values.layer}`,
   profile: values.profile,
+  display: values.display,
   seconds,
   warmup,
   runs: repeat,
@@ -412,12 +418,12 @@ try {
     'Complete isolation baseline unavailable',
   )
   if (values.display === 'virtual') {
-    display = await startDisplay(output, `${output}/sample`)
+    display = await startOwnedDisplay(output, `${output}/sample`)
     report.displayOwner = display.owner
   }
   host = monitorHost(output, onHost)
   report.eligibility = host.evidence
-  status('starting')
+  status('starting', { display: values.display })
   // One attempt per iteration; an accepted run advances the slot, a host
   // exclusion spends another attempt and anything else ends the command.
   let runSlot = 0,
@@ -1167,7 +1173,7 @@ try {
   if (last && !last.host) {
     last.host = host.settle()
     last.error = String(error)
-  }
+  } else status('command failed', { error: report.error })
   if (!lease)
     report.eligibility.reasons = ['native-measurement-lease-unavailable']
   process.exitCode = 1
@@ -1180,6 +1186,7 @@ try {
     } catch (error) {
       report.error = String(error)
       process.exitCode = 1
+      status('command failed', { error: report.error })
     }
   }
   report.isolation.after = captureIsolation(isolationPolicy)
@@ -1224,10 +1231,10 @@ try {
   writeFileSync(`${output}/summary.json`, summary())
   writeFileSync(`${output}/report.md`, markdown(report))
 }
-save(report.lifecycle.status)
+save(report.lifecycle.status, report.error ? { error: report.error } : {})
 console.error(
   [
-    `${attemptSummary(report)}; eligibility ${report.eligibility.status}${report.eligibility.reasons.length ? ` (${report.eligibility.reasons.join(', ')})` : ''}`,
+    `${attemptSummary(report)}; display mode ${report.contract.display.mode}; eligibility ${report.eligibility.status}${report.eligibility.reasons.length ? ` (${report.eligibility.reasons.join(', ')})` : ''}`,
     ...attemptLines(report).map((line) => `  ${line}`),
   ].join('\n'),
 )

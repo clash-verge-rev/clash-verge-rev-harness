@@ -4,6 +4,8 @@ import {
   mkdirSync,
   mkdtempSync,
   writeFileSync,
+  readFileSync,
+  existsSync,
   rmSync,
   realpathSync,
   symlinkSync,
@@ -59,6 +61,8 @@ import {
   validDisplayOwner,
   validDisplayObservation,
   virtualDisplayContract,
+  defaultDisplay,
+  startOwnedDisplay,
 } from './display.mjs'
 
 const latest = (sequence) => {
@@ -871,6 +875,44 @@ test('virtual display ownership, complete containment and environment comparison
   const earlyExit = structuredClone(virtual)
   earlyExit.displayCleanup.exitedBeforeRequest = true
   assert.equal(compare(earlyExit, earlyExit).verdict, 'invalid')
+})
+
+test('the owned virtual display is the default and never falls back to the physical display', {
+  skip: process.platform !== 'darwin',
+}, async () => {
+  assert.equal(defaultDisplay, 'virtual')
+  const optIn = /--display physical/
+  // The helper cannot be compiled: nothing is owned or launched.
+  const directory = realpathSync(mkdtempSync('/tmp/cvr-display-fallback-'))
+  try {
+    await assert.rejects(
+      startOwnedDisplay(join(directory, 'absent'), join(directory, 'sample')),
+      (error) => {
+        assert.match(error.message, optIn)
+        assert.match(error.message, /clang/)
+        return true
+      },
+    )
+    // The helper exits before creation: its topology is restored and the
+    // cause stays named.
+    await assert.rejects(
+      startOwnedDisplay(directory, join(directory, 'absent')),
+      (error) => {
+        assert.match(error.message, optIn)
+        assert.match(error.message, /absent/)
+        return true
+      },
+    )
+    const cleanup = JSON.parse(
+      readFileSync(join(directory, 'display-cleanup.json'), 'utf8'),
+    )
+    assert.equal(cleanup.helperExited, true)
+    assert.equal(cleanup.exitedBeforeRequest, false)
+    assert.equal(cleanup.topologyRestored, true)
+    assert.equal(existsSync(join(directory, 'display-owner.json')), false)
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
 })
 
 test('command isolation rejects drift, unavailable snapshots and differing baselines', () => {

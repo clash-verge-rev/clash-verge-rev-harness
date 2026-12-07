@@ -185,11 +185,13 @@ export async function startDisplay(output, sampler) {
       resolve(output, 'display-cleanup.json'),
       JSON.stringify(cleanup, null, 2),
     )
-    if (
-      exitedBeforeRequest ||
-      !cleanup.helperExited ||
-      !cleanup.topologyRestored
-    )
+    if (exitedBeforeRequest)
+      throw new Error(
+        'Owned virtual display helper exited before it was stopped',
+      )
+    if (!cleanup.helperExited)
+      throw new Error('Owned virtual display helper did not exit')
+    if (!cleanup.topologyRestored)
       throw new Error(
         'Virtual display cleanup did not restore original topology',
       )
@@ -205,7 +207,12 @@ export async function startDisplay(output, sampler) {
         const newline = text.indexOf('\n')
         if (newline < 0) return
         try {
-          done(JSON.parse(text.slice(0, newline)))
+          const created = JSON.parse(text.slice(0, newline))
+          // An unavailable private API or a rejected creation is reported as
+          // an error line before the helper exits.
+          if (created.error)
+            reject(new Error(`Virtual display helper: ${created.error}`))
+          else done(created)
         } catch (e) {
           reject(e)
         }
@@ -249,6 +256,22 @@ export async function startDisplay(output, sampler) {
   }
 }
 
+export const displayModes = ['physical', 'virtual']
+// The owned virtual display is the default. The user's screens are used only
+// by the explicit `--display physical` opt-in, never as a fallback when the
+// owned helper cannot start.
+export const defaultDisplay = 'virtual'
+export async function startOwnedDisplay(output, sampler) {
+  try {
+    return await startDisplay(output, sampler)
+  } catch (error) {
+    const causes = error instanceof AggregateError ? error.errors : [error]
+    throw new Error(
+      `Owned virtual display unavailable: ${causes.map(String).join('; ')}; nothing was launched and the physical display is never used as a fallback (explicit opt-in: --display physical)`,
+      { cause: error },
+    )
+  }
+}
 export const virtualDisplayContract = {
   mode: 'virtual',
   logical: [1280, 900],

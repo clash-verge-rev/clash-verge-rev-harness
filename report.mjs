@@ -711,7 +711,7 @@ export function markdown(report) {
   const lines = [
     `# ${report.contract.scenario} / ${report.contract.layer} - replay measurement`,
     '',
-    `Transport: ${report.contract.transport}. Allocator: ${report.contract.allocator}. Profile: ${report.contract.profile}; source interval ${report.contract.replayMs} ms.`,
+    `Transport: ${report.contract.transport}. Display: ${report.contract.display.mode}. Allocator: ${report.contract.allocator}. Profile: ${report.contract.profile}; source interval ${report.contract.replayMs} ms.`,
     '',
     `Lifecycle phases complete: ${report.runs.filter((r) => r.ok).length}/${report.runs.length}. Performance eligibility: ${report.eligibility?.status ?? 'unavailable'}; reasons: ${report.eligibility?.reasons?.join(', ') || 'none'}.`,
     '',

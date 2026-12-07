@@ -170,9 +170,10 @@ launching. A quiet-window timeout, contamination before the first sample and an
 unreachable coverage floor spend another attempt; each attempt has its own
 120 s quiet budget and fixed duration, so a command lasts at most
 `repeat × attempts × (120 s + run)`. The first valid attempt ends its run slot;
-later attempts are never started for it. A locked console, a window that is
-occluded or outside the active Space, a scene or validity failure, a signal and
-failed cleanup are not retried and end the command with exit 1. A launched
+later attempts are never started for it. A locked console, an owned virtual
+display that cannot start, a window that is occluded or outside the active
+Space, a scene or validity failure, a signal and failed cleanup are not retried
+and end the command with exit 1. A launched
 attempt that failed that way is kept in `runs` with `ok=false`; a failure
 before launch is recorded in `attempts` only. Retries are decided by validity
 only.
@@ -212,10 +213,12 @@ Every state change prints one line to stderr (`starting`; `waiting for quiet`
 with console state, load, build-process count, CPU and quiet streak; `quiet
 accepted`; `launched`; `ready`; `phase`; `measuring` every 30 samples;
 `contaminated` with its reason and effect; `phase end`; `voided`, `accepted` or
-`failed`) and atomically rewrites `progress.json` in the output directory.
+`failed`; `command failed` for a failure outside any attempt) and atomically
+rewrites `progress.json` in the output directory. The starting line and
+`progress.json` state the display mode, as do the end summary and `report.md`.
 Progress reporting is best-effort and never fails a measurement. The command
-ends with one line per attempt on stderr and in `report.md`. stdout keeps
-`Run N: passed` and `Reports:`.
+ends with a summary and one line per attempt on stderr and in `report.md`.
+stdout keeps `Run N: passed` and `Reports:`.
 
 ## Isolation And Visibility
 
@@ -224,9 +227,13 @@ does not read or write daily configuration, subscriptions, proxy, TUN or Service
 It uses a distinct app identity and incognito WebView. Both automatic services
 bind loopback and are owned by the current run; never kill processes by name.
 
-The measurement window stays above ordinary windows and covers part of the screen,
-without activation or mouse capture: clicks pass through to the application behind it.
-Native topmost and click-through states are verified, while native focus and application
+The measurement window stays above ordinary windows and covers part of its
+display, without activation or mouse capture: clicks pass through to the
+application behind it. By default that display is the owned
+[virtual display](#virtual-display), so the user's screens, Spaces and foreground
+stay free; only the explicit `--display physical` opt-in places the window on
+the user's screen. Native topmost and click-through states are verified, while
+native focus and application
 activation must remain false. WebDriver uses the embedded WebView directly; DOM focus
 is recorded but not required. Daily windows are unchanged; the topmost window exits
 with its owned measurement instance. You may keep using another application.
@@ -443,24 +450,29 @@ Normal product builds never discover or import this external tool. Explicit path
 are the local integration contract; there is no remote, submodule or historical
 adapter discovery mechanism.
 
-## Optional virtual display
+## Virtual Display
 
-The default `--display physical` preserves the existing window behavior. Use
-`--display virtual` to let this command compile and own a short-lived macOS
-CGVirtualDisplay helper, with no driver install, global defaults or login item:
+`--display virtual` is the default: each command compiles and owns a short-lived
+macOS CGVirtualDisplay helper, with no driver install, global defaults or login
+item, and shows the measurement window only there. `--display physical` is the
+explicit opt-in for the earlier window behavior on the user's display:
 
 ```sh
-caffeinate -di node "$harness/run.mjs" --project "$project" --binary target/perf/build/clash-verge --display virtual --output target/perf/virtual-smoke --repeat 1 --seconds 5 --warmup 2 --capture-smoke
+caffeinate -di node "$harness/run.mjs" --project "$project" --binary target/perf/build/clash-verge --output target/perf/virtual-smoke --repeat 1 --seconds 5 --warmup 2 --capture-smoke
+caffeinate -di node "$harness/run.mjs" --project "$project" --binary target/perf/build/clash-verge --display physical --output target/perf/physical-smoke --repeat 1 --seconds 5 --warmup 2
 ```
 
-The helper uses a private macOS API and fails when unavailable. It creates a new
-1280×900 logical / 2560×1800 pixel display at DPR 2 and 60 Hz outside all existing
-screens, checks that every pre-existing screen is unchanged, and places only the
-hidden measurement window inside its AppKit visibleFrame before showing it. The
-owned window joins all Spaces with MoveToActiveSpace cleared; no user window or
-Space is moved. Native samples keep exact screen identity, full-frame containment,
-mode, DPR, refresh, visibility, nonactivation and click-through checks. No new
-transport, workload or product behavior is enabled by this option.
+The helper uses a private macOS API. When it cannot start (private API
+unavailable, creation failed, topology check failed or early exit), the command
+fails before launching an app, prints the cause with `--display physical` named
+as the explicit opt-in and never falls back to the user's display. It creates a
+new 1280×900 logical / 2560×1800 pixel display at DPR 2 and 60 Hz outside all
+existing screens, checks that every pre-existing screen is unchanged, and places
+only the hidden measurement window inside its AppKit visibleFrame before showing
+it. The owned window joins all Spaces with MoveToActiveSpace cleared; no user
+window or Space is moved. Native samples keep exact screen identity, full-frame
+containment, mode, DPR, refresh, visibility, nonactivation and click-through
+checks. No new transport, workload or product behavior is enabled by this option.
 
 One helper is held for the command's serial independent app runs. The runner
 verifies helper PID/start/executable/hash before creating or observing an app.
@@ -472,11 +484,14 @@ live PID do not count as an exit. A separate helper process then enumerates scre
 gone and all original topology fields are restored. Raw creation, process identity
 and cleanup evidence stays with the report. Cleanup refuses a live helper PID.
 
-Physical and virtual reports are incomparable. Virtual A/A compares stable display
-parameters while validating each report's own dynamic display ID and helper
-identity; different IDs alone do not change the workload. `--capture-smoke` takes
-one owned WebView screenshot before warmup/timed samples, never the user desktop.
-It proves rendered WebView content, not physical scanout or every composed frame.
+Physical and virtual reports are incomparable: reports produced before the
+virtual display became the default used the physical display
+(`display.mode: physical`) unless they passed `--display virtual`. Virtual A/A
+compares stable display parameters while validating each report's own dynamic
+display ID and helper identity; different IDs alone do not change the workload.
+`--capture-smoke` takes one owned WebView screenshot before warmup/timed samples,
+never the user desktop. It proves rendered WebView content, not physical scanout
+or every composed frame.
 
 If the helper disappears unexpectedly, native move/scale callbacks and subsequent
 observations hide and terminate the owned app rather than falling back to the main
