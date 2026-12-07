@@ -5,9 +5,15 @@ import { hash, webdriverAutomation } from './project.mjs'
 import { validDisplayObservation, validDisplayReport } from './display.mjs'
 import { validIsolation } from './isolation.mjs'
 
-import { validEligibility } from './host.mjs'
+import {
+  attemptHostOutcome,
+  contaminationDetail,
+  contaminatedSamples,
+  hostPolicy,
+  validEligibility,
+} from './host.mjs'
 
-export const SCHEMA = 'webview-replay-v11'
+export const SCHEMA = 'webview-replay-v12'
 export const phases = ['foreground', 'hidden', 'restored']
 export const roles = ['webview', 'main']
 export const quantile = (values, p) => {
@@ -33,23 +39,33 @@ export function delta(previous, next) {
     return null
   return ((next.cpu - previous.cpu) / (next.time - previous.time)) * 100000
 }
-export function summarize(rows, seconds) {
+// `excluded` marks samples removed by host contamination. A clean sample
+// keeps its collected predecessor only when no excluded sample lies between,
+// so a CPU interval never spans an unobserved second.
+export function summarize(rows, seconds, excluded = () => false) {
   const output = {}
   for (const phase of phases)
     for (const role of roles) {
       const selected = rows.filter((r) => r.phase === phase && r.role === role)
-      const samples = selected.map((r, i) => ({
-        ...r,
-        percent: delta(selected[i - 1], r),
-        cpuDelta: i ? r.cpu - selected[i - 1].cpu : null,
-      }))
+      const clean = selected.flatMap((r, i) =>
+        excluded(r) ? [] : [{ r, previous: selected[i - 1] }],
+      )
+      const samples = clean.map(({ r, previous }, i) => {
+        const percent =
+          i && previous === clean[i - 1].r ? delta(previous, r) : null
+        return {
+          ...r,
+          percent,
+          cpuDelta: percent === null ? null : r.cpu - previous.cpu,
+        }
+      })
       const valid = samples.filter((r) => Number.isFinite(r.percent))
       const memory = samples.map((r) => r.rss)
       const span =
         samples.length > 1 ? samples.at(-1).time - samples[0].time : 0
       const continuous =
-        samples.length > 1 &&
-        samples.every(
+        selected.length > 1 &&
+        selected.every(
           (r) =>
             [r.time, r.cpu, r.rss, r.footprint].every(Number.isFinite) &&
             Number.isInteger(r.pid) &&
@@ -60,21 +76,45 @@ export function summarize(rows, seconds) {
             r.rss > 0 &&
             r.footprint > 0,
         ) &&
-        samples.every(
+        selected.every(
           (r, i) =>
             !i ||
-            (r.time > samples[i - 1].time &&
-              r.time - samples[i - 1].time < 2500 &&
-              r.cpu >= samples[i - 1].cpu &&
-              r.pid === samples[i - 1].pid &&
-              r.start === samples[i - 1].start),
+            (r.time > selected[i - 1].time &&
+              r.time - selected[i - 1].time < 2500 &&
+              r.cpu >= selected[i - 1].cpu &&
+              r.pid === selected[i - 1].pid &&
+              r.start === selected[i - 1].start),
         )
+      const runs = []
+      clean.forEach(({ r, previous }, i) => {
+        if (!i || previous !== clean[i - 1].r) runs.push([])
+        runs.at(-1).push(r)
+      })
+      const longest = runs.reduce(
+        (best, run) =>
+          run.at(-1).time - run[0].time >
+          (best.at(-1)?.time ?? 0) - (best[0]?.time ?? 0)
+            ? run
+            : best,
+        [],
+      )
+      const longestSpan =
+        longest.length > 1 ? longest.at(-1).time - longest[0].time : 0
+      const unmeasured = samples.reduce(
+        (sum, r, i) =>
+          i && clean[i].previous !== clean[i - 1].r
+            ? sum + r.time - samples[i - 1].time
+            : sum,
+        0,
+      )
       output[`${phase}/${role}`] = {
         count: samples.length,
+        excluded: selected.length - samples.length,
         cpuCount: valid.length,
         missing: Math.max(0, Math.floor(seconds) - samples.length),
         coverage: Math.min(1, samples.length / seconds),
         continuous,
+        longestCleanSeconds: longestSpan / 1000,
         observedSeconds: span / 1000,
         intervalCoverage: Math.min(1, span / ((seconds - 1) * 1000)),
         cpuMean: null,
@@ -105,21 +145,26 @@ export function summarize(rows, seconds) {
           samples.map((r) => r.footprint),
           1,
         ),
-        footprintDelta: continuous
-          ? samples.at(-1).footprint - samples[0].footprint
-          : null,
+        footprintDelta:
+          continuous && samples.length > 1
+            ? samples.at(-1).footprint - samples[0].footprint
+            : null,
         rssP50: quantile(memory, 0.5),
         rssP95: quantile(memory, 0.95),
         rssPeak: quantile(memory, 1),
-        rssDelta: continuous ? samples.at(-1).rss - samples[0].rss : null,
+        rssDelta:
+          continuous && samples.length > 1
+            ? samples.at(-1).rss - samples[0].rss
+            : null,
         rssSlopeBytesPerSecond:
-          span >= 60000 && continuous
-            ? (samples.at(-1).rss - samples[0].rss) / (span / 1000)
+          longestSpan >= hostPolicy.cleanContinuousMs && continuous
+            ? (longest.at(-1).rss - longest[0].rss) / (longestSpan / 1000)
             : null,
       }
       output[`${phase}/${role}`].cpuMean =
-        valid.length && span > 0
-          ? (output[`${phase}/${role}`].cpuSeconds / span) * 100000
+        valid.length && span - unmeasured > 0
+          ? (output[`${phase}/${role}`].cpuSeconds / (span - unmeasured)) *
+            100000
           : null
     }
   return output
@@ -129,6 +174,26 @@ export function replayValues(sequence) {
     up: 100000 + (sequence % 20) * 10000,
     down: 500000 + (sequence % 30) * 20000,
   }
+}
+export function cleanStats(samples, seconds, observations) {
+  const skip = contaminatedSamples(samples, observations)
+  return summarize(samples, seconds, (sample) => skip.has(sample))
+}
+export function coverageFailure(stats, samples, seconds, observations) {
+  if (validStats(stats, seconds)) return null
+  return contaminatedSamples(samples, observations).size
+    ? 'host-measurement-coverage-incomplete'
+    : 'insufficient coverage or process discontinuity'
+}
+// The floors are decided on statistics that include every observation up to
+// hostEnded: contamination that lands late can only lower them, so a complete
+// attempt is admitted here and nowhere else.
+export function admission(run, observations, seconds) {
+  const stats = cleanStats(run.samples, seconds, observations)
+  const failure = run.ok
+    ? coverageFailure(stats, run.samples, seconds, observations)
+    : null
+  return { stats, failure, accepted: run.ok && failure === null }
 }
 export const validVisibility = (s) =>
   typeof s.hidden === 'boolean' &&
@@ -218,12 +283,27 @@ export function compare(a, b, threshold = null, adapterReview = null) {
     'ready',
     ...phases.flatMap((phase) => [phase, `${phase}:end`]),
   ]
+  const statsOf = (x, samples) =>
+    cleanStats(samples, x.contract.seconds, x.eligibility.observations)
+  // A voided attempt must not have been acceptable. A structural fault,
+  // contamination before the first sample and a silent observer void by
+  // policy; only a coverage void is confirmed against the attempt's samples.
+  const justlyVoided = (x) => (attempt, index) => {
+    if (attempt.accepted) return true
+    const outcome = attemptHostOutcome(x, index)
+    if (outcome !== 'coverage') return outcome !== null
+    return (
+      expectedMarks.length !== attempt.marks?.length ||
+      !validStats(statsOf(x, attempt.samples), x.contract.seconds)
+    )
+  }
   const valid = (x) =>
     x?.schema === SCHEMA &&
     !x.error &&
     validDisplayReport(x) &&
     validIsolation(x) &&
     validEligibility(x) &&
+    x.attempts.every(justlyVoided(x)) &&
     x.lifecycle?.status === 'complete' &&
     x.measurementLeaseReleased === true &&
     x.build?.identityVersion === 2 &&
@@ -302,7 +382,7 @@ export function compare(a, b, threshold = null, adapterReview = null) {
         !r.marks.every((m) => m && typeof m.name === 'string')
       )
         return false
-      stats.set(r, summarize(r.samples, x.contract.seconds))
+      stats.set(r, statsOf(x, r.samples))
       return (
         (x.contract.scenario === 'traffic' ||
           (r.recovery?.stopped === r.recovery?.idle &&
@@ -372,7 +452,7 @@ export function compare(a, b, threshold = null, adapterReview = null) {
                   phases.indexOf(s.phase) >= phases.indexOf(rows[i - 1].phase)),
             ),
         ) &&
-        validStats(stats.get(r)) &&
+        validStats(stats.get(r), x.contract.seconds) &&
         phases.every((phase) => {
           const start = r.marks.find((m) => m.name === phase)
           const end = r.marks.find((m) => m.name === `${phase}:end`)
@@ -414,6 +494,19 @@ export function compare(a, b, threshold = null, adapterReview = null) {
       )
     })
   const groups = [a, b].map((input) => (Array.isArray(input) ? input : [input]))
+  const foreign = [
+    ...new Set(
+      groups
+        .flat()
+        .map((report) => report?.schema)
+        .filter((schema) => schema !== SCHEMA),
+    ),
+  ]
+  if (foreign.length)
+    return {
+      verdict: 'invalid',
+      reason: `report schema ${foreign.map(String).join(', ')} is not ${SCHEMA}; reports of another schema are rejected rather than migrated`,
+    }
   if (
     groups.some((group) =>
       group.some(
@@ -560,6 +653,60 @@ export function compare(a, b, threshold = null, adapterReview = null) {
     metrics,
   }
 }
+export function attemptLines(report) {
+  return report.attempts.map((a) => {
+    const run = a.accepted
+      ? report.runs.find((r) => r.attempt === a.attempt)
+      : a
+    const outcome = a.accepted
+      ? 'accepted'
+      : !a.host
+        ? 'running'
+        : a.host.status === 'excluded'
+          ? 'voided'
+          : 'failed'
+    const first = a.host?.contaminations?.[0]
+    const row =
+      first &&
+      report.eligibility?.observations?.find(
+        (observation) =>
+          observation.stage === 'measurement' &&
+          observation.time === first.time,
+      )
+    const excluded = Object.values(run?.stats ?? {}).reduce(
+      (sum, s) => sum + (s.excluded ?? 0),
+      0,
+    )
+    return [
+      `#${a.attempt} run ${a.slot + 1} ${outcome}`,
+      !a.launched
+        ? 'not launched'
+        : Number.isFinite(run?.hostEnded)
+          ? `+${((run.hostEnded - run.hostStarted) / 1000).toFixed(0)}s in ${run?.samples?.at(-1)?.phase ?? run?.marks?.findLast((m) => phases.includes(m.name))?.name ?? (run?.marks?.length ? 'ready' : 'startup')}`
+          : 'in progress',
+      a.host?.reasons?.join(', ') || '-',
+      row && contaminationDetail(row) ? `(${contaminationDetail(row)})` : '',
+      excluded ? `excluded samples ${excluded}` : '',
+      outcome === 'failed' && a.error ? a.error : '',
+    ]
+      .filter(Boolean)
+      .join('; ')
+  })
+}
+// Every attempt is exactly one of accepted, voided by host policy or failed;
+// at the end of a command the three sum to the number of attempts.
+export function attemptCounts(report) {
+  const count = (predicate) => report.attempts.filter(predicate).length
+  return {
+    accepted: count((a) => a.accepted),
+    voided: count((a) => !a.accepted && a.host?.status === 'excluded'),
+    failed: count((a) => !a.accepted && a.host && a.host.status !== 'excluded'),
+  }
+}
+export const attemptSummary = (report) => {
+  const { accepted, voided, failed } = attemptCounts(report)
+  return `Attempts (at most ${report.attemptLimit} per run, ${report.requestedRuns} run(s) requested): ${report.attempts.length} = accepted ${accepted} + voided by host policy ${voided} + failed ${failed}`
+}
 export function markdown(report) {
   const lines = [
     `# ${report.contract.scenario} / ${report.contract.layer} - replay measurement`,
@@ -568,9 +715,13 @@ export function markdown(report) {
     '',
     `Lifecycle phases complete: ${report.runs.filter((r) => r.ok).length}/${report.runs.length}. Performance eligibility: ${report.eligibility?.status ?? 'unavailable'}; reasons: ${report.eligibility?.reasons?.join(', ') || 'none'}.`,
     '',
-    'Host CPU/load/memory pressure describe whole-host capacity, including the candidate. Build-process presence is a separate conservative exclusion and does not prove load intensity or causation. Zero automatic retries; excluded raw attempts are retained. No benefit conclusion is available from ineligible samples.',
+    'Host CPU/load/memory pressure describe whole-host capacity, including the candidate. Build-process presence is a separate conservative exclusion and does not prove load intensity or causation. From the first sample on, a contaminated host observation excludes the measured samples whose one-second interval it overlaps; they enter no statistic. Contamination before the first sample, an unreachable coverage floor and quiet-window timeouts void the attempt. Re-attempts are bounded by --attempts, stop at the first valid attempt per requested run and apply to host exclusions only; every attempt is retained below. No benefit conclusion is available from ineligible samples.',
     '',
-    'CPU: one fully occupied core = 100%. Memory: RSS and physical footprint are separate process byte counts, not exclusive ownership. Null = unavailable; first CPU observation has no delta. Slope requires 60 seconds of continuous observations.',
+    attemptSummary(report) + '.',
+    '',
+    ...attemptLines(report).map((line) => `- ${line}`),
+    '',
+    'CPU: one fully occupied core = 100%. Memory: RSS and physical footprint are separate process byte counts, not exclusive ownership. Null = unavailable; first CPU observation has no delta. Slope requires 60 seconds of continuous clean observations.',
     '',
     '| Run / stage / role | CPU mean / P50 / P95 / peak (%) | CPU s | RSS P50 / P95 / peak / delta (bytes) | Footprint P50 / P95 / peak / delta (bytes) | Samples / coverage |',
     '|---|---|---|---|---|---|',
@@ -594,13 +745,17 @@ export function markdown(report) {
   )
   return lines.join('\n') + '\n'
 }
-export const validStats = (stats) =>
+// The slope floor keeps a v11 invariant: an uncontaminated phase always
+// yields a slope once its span reaches cleanContinuousMs.
+export const validStats = (stats, seconds) =>
   Object.values(stats).every(
     (s) =>
       s.continuous &&
-      s.coverage >= 0.8 &&
-      s.intervalCoverage >= 0.8 &&
-      s.cpuCount >= 3,
+      s.coverage >= hostPolicy.cleanCoverageFloor &&
+      s.intervalCoverage >= hostPolicy.cleanCoverageFloor &&
+      s.cpuCount >= 3 &&
+      ((seconds - 1) * 1000 < hostPolicy.cleanContinuousMs ||
+        s.rssSlopeBytesPerSecond !== null),
   )
 
 function validContract(contract) {

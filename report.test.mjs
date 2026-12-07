@@ -24,11 +24,21 @@ import {
   SCHEMA,
   validVisibility,
   validDelivery,
+  validStats,
+  admission,
+  attemptCounts,
+  attemptLines,
+  attemptSummary,
+  markdown,
 } from './report.mjs'
 import {
+  attemptHostFault,
+  attemptHostOutcome,
   buildProcesses,
+  contaminatedSamples,
   hostPolicy,
   hostReasons,
+  monitorHost,
   validEligibility,
 } from './host.mjs'
 import {
@@ -74,71 +84,6 @@ const observation = (phase, now) => ({
   occluded: false,
   activeSpace: true,
 })
-const rows = phases.flatMap((phase, phaseIndex) =>
-  roles.flatMap((role) =>
-    Array.from({ length: 5 }, (_, i) => ({
-      phase,
-      role,
-      pid: role === 'main' ? 1 : 2,
-      start: '1',
-      time: (phaseIndex * 5 + i) * 1000,
-      cpu: (phaseIndex * 5 + i) / 10,
-      rss: 100 + i,
-      footprint: 80 + i,
-    })),
-  ),
-)
-const run = {
-  ok: true,
-  hostStarted: 11001,
-  hostEnded: 30000,
-  samples: rows.map((sample) => ({ ...sample, time: sample.time + 12000 })),
-  cleanup: { mainExited: true, driverClosed: true, webviewExited: true },
-  replay: { sent: 130, maxLateMs: 10 },
-  actualWarmupMs: 3000,
-  observations: phases.map((phase, i) => ({
-    ...observation(phase, 2000 + i * 10000),
-    received: 35 + i * 35,
-    points: 34 + i * 35,
-    gaps: 0,
-    ...latest(34 + i * 35),
-  })),
-  marks: [
-    { name: 'ready', time: 1 },
-    ...phases.flatMap((name, i) => [
-      {
-        name,
-        target: 35 + i * 35,
-        deadlineIndex: 35 + i * 35,
-        senderSent: 35 + i * 35,
-        received: 35 + i * 35,
-        points: 34 + i * 35,
-        ...latest(34 + i * 35),
-        gaps: 0,
-        time: 1000 + i * 10000,
-        ...observation(name, 1000 + i * 10000),
-        pixelsSha256: 'a'.repeat(64),
-      },
-      {
-        name: `${name}:end`,
-        deadlineIndex: 60 + i * 35,
-        senderSent: 60 + i * 35,
-        received: 60 + i * 35,
-        points: 59 + i * 35,
-        ...latest(59 + i * 35),
-        gaps: 0,
-        time: 6000 + i * 10000,
-        ...observation(name, 6000 + i * 10000),
-        pixelsSha256: 'b'.repeat(64),
-      },
-    ]),
-  ],
-}
-run.consoleStates = run.marks.map((m, i) => ({
-  name: i ? m.name : 'initial',
-  time: m.time,
-  locked: false,
-}))
 const isolationSnapshot = {
   at: 1,
   configuration: {
@@ -150,107 +95,329 @@ const isolationSnapshot = {
 }
 const webdriver =
   '1.5.1 (registry+https://github.com/rust-lang/crates.io-index)'
-const baseline = {
-  schema: SCHEMA,
-  lifecycle: { status: 'complete' },
-  measurementLeaseReleased: true,
-  eligibility: {
-    policy: hostPolicy,
-    status: 'eligible',
-    reasons: [],
-    windows: Array.from({ length: 3 }, (_, i) => ({
-      started: i * 50000,
-      quietStarted: 1000 + i * 50000,
-      ended: 11000 + i * 50000,
-      accepted: true,
-    })),
-    observations: Array.from({ length: 131 }, (_, i) => ({
-      time: i * 1000,
-      stage: i % 50 <= 11 ? 'quiet' : i % 50 <= 30 ? 'measurement' : 'cleanup',
-      logicalCpus: 1,
-      cpuCounters: [{ user: i * 10, nice: 0, sys: 0, idle: i * 90, irq: 0 }],
-      cpuBusyPercent: i ? 10 : null,
-      load1: 0.1,
-      memoryPressure: 1,
-      buildProcesses: [],
-    })),
-  },
-  isolation: {
-    before: isolationSnapshot,
-    after: structuredClone(isolationSnapshot),
-    result: isolationResult(isolationSnapshot, isolationSnapshot),
-  },
-  harnessSha256: 'fixture-harness',
-  build: {
-    identityVersion: 2,
-    webdriver,
-    buildInputs: {
-      before: { sha256: 'inputs', packages: ['fixture'] },
-      after: { sha256: 'inputs' },
+// One attempt per `specs` entry, in order. An accepted spec may list
+// `contaminated` sample slots and `late: true` (a contaminated observation
+// landing just before hostEnded); `void` models the host exclusions:
+// 'quiet' (nothing launched), 'presample' (before the first sample),
+// 'coverage' (every phase collected; excluded samples break a floor) and
+// 'stale' (a silent observer: `gap` names the observation that is missing).
+function fixture({
+  seconds = 5,
+  specs = [{}, {}, {}],
+  attemptLimit = specs.length,
+} = {}) {
+  const per = seconds,
+    points = 5 * (per + 2),
+    span = (per + 5) * 1000,
+    cycle = 35 + 3 * per
+  const report = {
+    schema: SCHEMA,
+    lifecycle: { status: 'complete' },
+    measurementLeaseReleased: true,
+    requestedRuns: specs.filter((spec) => !spec.void).length,
+    attemptLimit,
+    attempts: [],
+    runs: [],
+    eligibility: {
+      policy: hostPolicy,
+      status: 'eligible',
+      reasons: [],
+      windows: [],
+      observations: [],
     },
-    head: 'fixture-head',
-    adapterFiles: { 'app.rs': 'fixture-native' },
-    adapterSha256: hash(JSON.stringify({ 'app.rs': 'fixture-native' })),
-    dirty: '',
-    sourceSha256: 'fixture-source',
-    dependencySha256: 'fixture-dependencies',
-    binarySha256: 'same',
-    frontendSha256: 'fixture-assets',
-    buildSettingsSha256: 'fixture-settings',
-    mode: 'release',
-    buildCommand: 'fixture-build',
-    binary: '/fixture/app',
-    toolchain: 'fixture-tools',
-    buildEnvironment: {},
-  },
-  contract: {
-    ...workload('traffic', 'component'),
-    display: { mode: 'physical' },
     isolation: {
-      method: isolationMethod,
-      policySha256: 'c'.repeat(64),
-      baselineSha256: isolationBaseline(isolationSnapshot),
+      before: isolationSnapshot,
+      after: structuredClone(isolationSnapshot),
+      result: isolationResult(isolationSnapshot, isolationSnapshot),
     },
-    allocator: 'default',
-    replayMs: 200,
-    consoleLocked: false,
-    windowPolicy: 'nonactivating-top-click-through-v1',
-    seconds: 5,
-    warmup: 2,
-    phaseTargets: [35, 70, 105],
-    transitionSeconds: 2,
-    readinessAllowanceSeconds: 5,
-    intervalMs: 1000,
-    samplingSchedule: 'absolute-one-second-slots-v1',
-    rangeMinutes: 10,
-    window: [1000, 700],
-    viewport: [1000, 668, 2],
-    method: 'fixture-method',
-    mode: 'release',
-    toolchain: 'fixture-tools',
-    buildSettingsSha256: 'fixture-settings',
-    platform: 'macOS',
-    machine: 'fixture-model',
-    arch: 'arm64',
-    host: 'fixture-host',
-    hardware: 'fixture-hardware',
-    power: 'fixture-power',
-    powerSource: 'AC',
-    webkit: 'fixture-webkit',
-    replay: 'fixture-5Hz',
-    automation: webdriverAutomation({ webdriver }),
-    buildEnvironment: {},
-  },
-  runs: Array.from({ length: 3 }, (_, i) => ({
-    ...run,
-    hostStarted: run.hostStarted + i * 50000,
-    hostEnded: run.hostEnded + i * 50000,
-    samples: run.samples.map((sample) => ({
-      ...sample,
-      time: sample.time + i * 50000,
-    })),
-  })),
+    harnessSha256: 'fixture-harness',
+    build: {
+      identityVersion: 2,
+      webdriver,
+      buildInputs: {
+        before: { sha256: 'inputs', packages: ['fixture'] },
+        after: { sha256: 'inputs' },
+      },
+      head: 'fixture-head',
+      adapterFiles: { 'app.rs': 'fixture-native' },
+      adapterSha256: hash(JSON.stringify({ 'app.rs': 'fixture-native' })),
+      dirty: '',
+      sourceSha256: 'fixture-source',
+      dependencySha256: 'fixture-dependencies',
+      binarySha256: 'same',
+      frontendSha256: 'fixture-assets',
+      buildSettingsSha256: 'fixture-settings',
+      mode: 'release',
+      buildCommand: 'fixture-build',
+      binary: '/fixture/app',
+      toolchain: 'fixture-tools',
+      buildEnvironment: {},
+    },
+    contract: {
+      ...workload('traffic', 'component'),
+      display: { mode: 'physical' },
+      isolation: {
+        method: isolationMethod,
+        policySha256: 'c'.repeat(64),
+        baselineSha256: isolationBaseline(isolationSnapshot),
+      },
+      allocator: 'default',
+      replayMs: 200,
+      consoleLocked: false,
+      windowPolicy: 'nonactivating-top-click-through-v1',
+      seconds: per,
+      warmup: 2,
+      phaseTargets: phases.map((_, i) => 35 + i * points),
+      transitionSeconds: 2,
+      readinessAllowanceSeconds: 5,
+      intervalMs: 1000,
+      samplingSchedule: 'absolute-one-second-slots-v1',
+      rangeMinutes: 10,
+      window: [1000, 700],
+      viewport: [1000, 668, 2],
+      method: 'fixture-method',
+      mode: 'release',
+      toolchain: 'fixture-tools',
+      buildSettingsSha256: 'fixture-settings',
+      platform: 'macOS',
+      machine: 'fixture-model',
+      arch: 'arm64',
+      host: 'fixture-host',
+      hardware: 'fixture-hardware',
+      power: 'fixture-power',
+      powerSource: 'AC',
+      webkit: 'fixture-webkit',
+      replay: 'fixture-5Hz',
+      automation: webdriverAutomation({ webdriver }),
+      buildEnvironment: {},
+    },
+  }
+  // A foreign build process observed in the measurement stage.
+  const taint = (row) => {
+    row.buildProcesses.push({ pid: 99, executable: '/cargo' })
+    return {
+      time: row.time,
+      epochMs: row.epochMs,
+      reasons: ['build-process-presence'],
+    }
+  }
+  let origin = 0,
+    g0 = 0
+  specs.forEach((spec, a) => {
+    // A timed-out quiet window spans the whole wait before the next attempt.
+    const length =
+      spec.void === 'quiet' ? hostPolicy.maxWaitMs / 1000 + 1 : cycle
+    const start = origin
+    const rows = Array.from({ length }, (_, j) => {
+      const g = g0 + j
+      return {
+        time: start + j * 1000,
+        epochMs: g * 1000,
+        stage:
+          spec.void === 'quiet'
+            ? 'quiet'
+            : j <= 11
+              ? 'quiet'
+              : j <= 15 + 3 * per
+                ? 'measurement'
+                : 'cleanup',
+        logicalCpus: 1,
+        cpuCounters: [{ user: g * 10, nice: 0, sys: 0, idle: g * 90, irq: 0 }],
+        cpuBusyPercent: g ? 10 : null,
+        load1: 0.1,
+        memoryPressure: 1,
+        buildProcesses: [],
+      }
+    })
+    origin += length * 1000
+    g0 += length
+    const window = {
+      started: start,
+      quietStarted: start + 1000,
+      ended:
+        spec.void === 'quiet' ? start + hostPolicy.maxWaitMs : start + 11000,
+      accepted: spec.void !== 'quiet',
+    }
+    const slot = report.runs.length
+    const attempt = {
+      attempt: a + 1,
+      slot,
+      accepted: false,
+      launched: spec.void !== 'quiet',
+      host: {
+        status: spec.void ? 'excluded' : 'eligible',
+        reasons: spec.void
+          ? [
+              spec.void === 'quiet'
+                ? 'quiet-window-timeout'
+                : spec.void === 'presample'
+                  ? 'build-process-presence'
+                  : spec.void === 'stale'
+                    ? 'host-observation-stale'
+                    : '',
+            ]
+          : [],
+        contaminations: [],
+      },
+    }
+    report.eligibility.windows.push(window)
+    report.eligibility.observations.push(...rows)
+    report.attempts.push(attempt)
+    if (!attempt.launched) {
+      attempt.error = 'Performance sample excluded: quiet-window-timeout'
+      return
+    }
+    const run = {
+      attempt: a + 1,
+      slot,
+      ok: !spec.void,
+      host: attempt.host,
+      hostStarted: start + 11001,
+      hostEnded: start + (15 + 3 * per) * 1000,
+      samples: phases.flatMap((phase, p) =>
+        roles.flatMap((role) =>
+          Array.from({ length: per }, (_, i) => ({
+            phase,
+            role,
+            pid: role === 'main' ? 1 : 2,
+            start: '1',
+            time: start + 12500 + (p * per + i) * 1000,
+            cpu: (p * per + i) / 10,
+            rss: 100 + i,
+            footprint: 80 + i,
+          })),
+        ),
+      ),
+      cleanup: { mainExited: true, driverClosed: true, webviewExited: true },
+      replay: { sent: 35 + 2 * points + 5 * per, maxLateMs: 10 },
+      actualWarmupMs: 3000,
+      observations: phases.map((phase, i) => ({
+        ...observation(phase, 2000 + i * span),
+        received: 35 + i * points,
+        points: 34 + i * points,
+        gaps: 0,
+        ...latest(34 + i * points),
+      })),
+      marks: [
+        { name: 'ready', time: 1 },
+        ...phases.flatMap((name, i) => [
+          {
+            name,
+            target: 35 + i * points,
+            deadlineIndex: 35 + i * points,
+            senderSent: 35 + i * points,
+            received: 35 + i * points,
+            points: 34 + i * points,
+            ...latest(34 + i * points),
+            gaps: 0,
+            time: 1000 + i * span,
+            ...observation(name, 1000 + i * span),
+            pixelsSha256: 'a'.repeat(64),
+          },
+          {
+            name: `${name}:end`,
+            deadlineIndex: 35 + i * points + 5 * per,
+            senderSent: 35 + i * points + 5 * per,
+            received: 35 + i * points + 5 * per,
+            points: 34 + i * points + 5 * per,
+            ...latest(34 + i * points + 5 * per),
+            gaps: 0,
+            time: 1000 + per * 1000 + i * span,
+            ...observation(name, 1000 + per * 1000 + i * span),
+            pixelsSha256: 'b'.repeat(64),
+          },
+        ]),
+      ],
+    }
+    run.consoleStates = run.marks.map((m, i) => ({
+      name: i ? m.name : 'initial',
+      time: m.time,
+      locked: false,
+    }))
+    const mark = (row) => attempt.host.contaminations.push(taint(row))
+    if (spec.void === 'presample') {
+      mark(rows[12])
+      run.hostEnded = start + 14000
+      Object.assign(run, {
+        ok: false,
+        error: 'Performance sample excluded: build-process-presence',
+        samples: [],
+        observations: [],
+        marks: [],
+        consoleStates: [],
+      })
+    } else if (spec.void === 'coverage') {
+      for (const k of spec.contaminated ?? [4]) mark(rows[12 + k])
+      attempt.host.reasons = [
+        'host-measurement-coverage-incomplete',
+        'build-process-presence',
+      ]
+      run.error = `Performance sample excluded: ${attempt.host.reasons.join(', ')}`
+    } else if (spec.void === 'stale') {
+      // The observer skipped one poll: the next observation reports the gap.
+      const observations = report.eligibility.observations
+      // 'last': the observer stays silent up to hostEnded.
+      const missing =
+        spec.gap === 'last'
+          ? [rows[14 + 3 * per], rows[15 + 3 * per]]
+          : [rows[12 + spec.gap]]
+      for (const row of missing)
+        observations.splice(observations.indexOf(row), 1)
+      if (spec.gap !== 'last')
+        attempt.host.contaminations.push({
+          time: rows[13 + spec.gap].time,
+          epochMs: rows[13 + spec.gap].epochMs,
+          reasons: ['host-observation-gap'],
+        })
+      run.error = 'Performance sample excluded: host-observation-stale'
+    } else for (const k of spec.contaminated ?? []) mark(rows[12 + k])
+    if (spec.late) {
+      // An observation still in flight at the last sample: it lands 300 ms
+      // after it and overlaps its CPU interval.
+      const last = run.samples.at(-1).time
+      const before = rows[Math.floor((last - start) / 1000)]
+      const after = rows[Math.floor((last - start) / 1000) + 1]
+      const fraction = (last + 300 - before.time) / 1000
+      const observations = report.eligibility.observations
+      const late = {
+        time: last + 300,
+        epochMs: last + 300,
+        stage: 'measurement',
+        logicalCpus: 1,
+        cpuCounters: [
+          {
+            user: before.cpuCounters[0].user + fraction * 10,
+            nice: 0,
+            sys: 0,
+            idle: before.cpuCounters[0].idle + fraction * 90,
+            irq: 0,
+          },
+        ],
+        cpuBusyPercent: 10,
+        load1: 0.1,
+        memoryPressure: 1,
+        buildProcesses: [],
+      }
+      attempt.host.contaminations.push(taint(late))
+      observations.splice(observations.indexOf(after), 0, late)
+      run.hostEnded = last + 400
+    }
+    const skip = contaminatedSamples(
+      run.samples,
+      report.eligibility.observations,
+    )
+    run.stats = summarize(run.samples, per, (sample) => skip.has(sample))
+    if (spec.void) Object.assign(attempt, run)
+    else {
+      attempt.accepted = true
+      report.runs.push(run)
+    }
+  })
+  return report
 }
+const baseline = fixture()
+const rows = baseline.runs[0].samples
+const run = baseline.runs[0]
 test('WebDriver reports bind the built crate and reject source drift', () => {
   const packages = [
     { id: 'unused', name: 'tauri-plugin-wdio-webdriver', version: '1.5.1' },
@@ -849,6 +1016,464 @@ test('host eligibility separates observed builds, whole-host load and excluded s
     compare(baseline, { ...baseline, eligibility: null }).verdict,
     'invalid',
   )
+})
+
+test('a contaminated observation excludes the samples whose one-second interval it overlaps', () => {
+  const hostRow = (time, extra = {}) => ({
+    time,
+    stage: 'measurement',
+    logicalCpus: 1,
+    cpuBusyPercent: 10,
+    load1: 0.1,
+    memoryPressure: 1,
+    buildProcesses: [],
+    ...extra,
+  })
+  const samples = Array.from({ length: 7 }, (_, i) => ({ time: i * 1000 }))
+  const rows = [500, 1500, 2500, 3500, 4500, 5500, 6500].map((time) =>
+    hostRow(time),
+  )
+  const build = { buildProcesses: [{ pid: 99, executable: '/cargo' }] }
+  const excluded = (observations) => [
+    ...contaminatedSamples(samples, observations),
+  ]
+  assert.deepEqual(excluded(rows), [])
+  // Polls sit between sample slots: the sample taken during the contaminated
+  // second and the next one share its CPU interval.
+  assert.deepEqual(
+    excluded(
+      rows.map((row) => (row.time === 2500 ? { ...row, ...build } : row)),
+    ),
+    [samples[2], samples[3]],
+  )
+  assert.deepEqual(
+    excluded(
+      rows.map((row) =>
+        row.time === 2500 ? { ...row, cpuBusyPercent: 40 } : row,
+      ),
+    ),
+    [samples[2], samples[3]],
+  )
+  assert.deepEqual(
+    excluded(
+      rows.map((row) => (row.time === 2500 ? { ...row, load1: 1 } : row)),
+    ),
+    [samples[2], samples[3]],
+  )
+  // A late observation leaves its whole span unobserved.
+  assert.deepEqual(excluded(rows.filter((row) => row.time !== 3500)), [
+    samples[3],
+    samples[4],
+    samples[5],
+  ])
+  assert.deepEqual(
+    excluded(
+      rows.map((row) =>
+        row.time === 2500 ? { ...row, ...build, stage: 'quiet' } : row,
+      ),
+    ),
+    [],
+  )
+})
+
+test('excluded samples leave every statistic while the phase floors still bind', () => {
+  const series = (count) =>
+    phases.flatMap((phase, p) =>
+      roles.flatMap((role) =>
+        Array.from({ length: count }, (_, i) => ({
+          phase,
+          role,
+          pid: role === 'main' ? 1 : 2,
+          start: '1',
+          time: (p * count + i) * 1000,
+          cpu: (p * count + i) / 10,
+          rss: 100 + p * count + i,
+          footprint: 80 + p * count + i,
+        })),
+      ),
+    )
+  const skipIn = (rows, phase, indexes, count) =>
+    new Set(
+      rows.filter(
+        (s) => s.phase === phase && indexes.includes((s.time / 1000) % count),
+      ),
+    )
+  const long = series(20)
+  const clean = summarize(long, 20)
+  const stats = summarize(long, 20, (s) =>
+    skipIn(long, 'hidden', [5, 6], 20).has(s),
+  )
+  assert.equal(clean['hidden/webview'].excluded, 0)
+  assert.equal(clean['hidden/webview'].rssSlopeBytesPerSecond, null)
+  assert.deepEqual(stats['foreground/webview'], clean['foreground/webview'])
+  const hidden = stats['hidden/webview']
+  assert.equal(hidden.excluded, 2)
+  assert.equal(hidden.count, 18)
+  assert.equal(hidden.coverage, 0.9)
+  assert.equal(hidden.cpuCount, 16)
+  assert.ok(Math.abs(hidden.cpuSeconds - 1.6) < 1e-9)
+  assert.ok(Math.abs(hidden.cpuMean - 10) < 1e-9)
+  assert.equal(hidden.rssDelta, 19)
+  assert.equal(hidden.longestCleanSeconds, 12)
+  assert.equal(validStats(stats, 20), true)
+  assert.equal(
+    validStats(
+      summarize(long, 20, (s) =>
+        skipIn(long, 'hidden', [4, 5, 6, 7, 8], 20).has(s),
+      ),
+      20,
+    ),
+    false,
+  )
+  for (const [key, value] of Object.entries({
+    cpuP50: 10,
+    cpuP95: 10,
+    cpuPeak: 10,
+    footprintP50: 110.5,
+    footprintP95: 118.15,
+    footprintPeak: 119,
+    rssP50: 130.5,
+    rssP95: 138.15,
+    rssPeak: 139,
+    footprintDelta: 19,
+  }))
+    assert.ok(Math.abs(hidden[key] - value) < 1e-9, `${key} ${hidden[key]}`)
+  // Excluded samples cannot move a statistic: their values are never read.
+  const excluded = (s) =>
+    s.phase === 'hidden' && [5, 6].includes((s.time / 1000) % 20)
+  const mutated = long.map((s, i) =>
+    excluded(s) ? { ...s, rss: 1e9, footprint: 1e9, cpu: long[i - 1].cpu } : s,
+  )
+  assert.deepEqual(summarize(mutated, 20, excluded), stats)
+  // Coverage alone is not enough: losing both ends of a phase also breaks
+  // the interval floor.
+  const edges = summarize(
+    series(10),
+    10,
+    (s) => s.phase === 'restored' && [8, 9].includes((s.time / 1000) % 10),
+  )
+  assert.equal(edges['restored/webview'].coverage, 0.8)
+  assert.ok(
+    Math.abs(edges['restored/webview'].intervalCoverage - 7 / 9) < 1e-12,
+  )
+  assert.equal(validStats(edges, 10), false)
+  const interior = summarize(
+    series(10),
+    10,
+    (s) => s.phase === 'restored' && [4, 5].includes((s.time / 1000) % 10),
+  )
+  assert.equal(interior['restored/webview'].intervalCoverage, 1)
+  assert.equal(validStats(interior, 10), true)
+  // A phase long enough for a slope must keep a continuous clean run.
+  const slow = series(70)
+  const slope = (indexes) =>
+    summarize(slow, 70, (s) => skipIn(slow, 'restored', indexes, 70).has(s))[
+      'restored/main'
+    ]
+  assert.equal(slope([]).rssSlopeBytesPerSecond, 1)
+  assert.equal(slope([2, 3]).rssSlopeBytesPerSecond, 1)
+  assert.equal(slope([30, 31]).rssSlopeBytesPerSecond, null)
+  assert.equal(
+    validStats(
+      summarize(slow, 70, (s) => skipIn(slow, 'restored', [30, 31], 70).has(s)),
+      70,
+    ),
+    false,
+  )
+})
+
+test('host exclusions are retried in order, retained, and never selected by benefit', () => {
+  const retried = fixture({
+    seconds: 10,
+    specs: [
+      { void: 'quiet' },
+      { void: 'presample' },
+      { void: 'coverage', contaminated: [2, 6] },
+      { contaminated: [12] },
+    ],
+  })
+  assert.equal(validEligibility(retried), true)
+  assert.equal(compare(retried, retried).kind, 'A/A')
+  const lines = attemptLines(retried)
+  assert.deepEqual(
+    lines.map((line) => line.split('; ').slice(0, 2)),
+    [
+      ['#1 run 1 voided', 'not launched'],
+      ['#2 run 1 voided', '+3s in startup'],
+      ['#3 run 1 voided', '+34s in restored'],
+      ['#4 run 1 accepted', '+34s in restored'],
+    ],
+  )
+  assert.match(lines[0], /quiet-window-timeout$/)
+  assert.match(lines[1], /build-process-presence; \(cargo\)$/)
+  assert.match(
+    lines[2],
+    /host-measurement-coverage-incomplete, build-process-presence; \(cargo\); excluded samples 8$/,
+  )
+  assert.match(lines[3], /-; \(cargo\); excluded samples 4$/)
+  const accepted = retried.runs[0]
+  const skip = contaminatedSamples(
+    accepted.samples,
+    retried.eligibility.observations,
+  )
+  const stats = summarize(accepted.samples, 10, (s) => skip.has(s))
+  assert.equal(stats['hidden/webview'].excluded, 2)
+  assert.equal(stats['hidden/webview'].coverage, 0.8)
+  assert.equal(validStats(stats, 10), true)
+  assert.equal(
+    Object.values(stats).reduce((sum, s) => sum + s.excluded, 0),
+    4,
+  )
+  const verdict = (edit) => {
+    const changed = structuredClone(retried)
+    edit(changed)
+    return compare(changed, changed).verdict
+  }
+  const rowOf = (x, attempt, k) =>
+    x.eligibility.observations.find(
+      (row) =>
+        row.time === x.eligibility.windows[attempt].started + (12 + k) * 1000,
+    )
+  // An attempt that would have passed its floors cannot be set aside.
+  assert.equal(
+    verdict((x) => {
+      x.attempts[2].host.contaminations = []
+      for (const k of [2, 6]) rowOf(x, 2, k).buildProcesses = []
+    }),
+    'invalid',
+  )
+  // Recorded contamination and raw observations must agree.
+  assert.equal(
+    verdict((x) => x.runs[0].host.contaminations.pop()),
+    'invalid',
+  )
+  assert.equal(
+    verdict((x) =>
+      rowOf(x, 3, 4).buildProcesses.push({ pid: 7, executable: '/rustc' }),
+    ),
+    'invalid',
+  )
+  // Only a host exclusion is retried, and no attempt follows an accepted one.
+  assert.equal(
+    verdict((x) => {
+      x.attempts[1].host.status = 'eligible'
+      x.attempts[1].host.reasons = []
+    }),
+    'invalid',
+  )
+  const extra = fixture({ seconds: 10, specs: [{}, { void: 'quiet' }] })
+  assert.equal(compare(extra, extra).verdict, 'invalid')
+  assert.equal(
+    validEligibility(
+      fixture({
+        seconds: 10,
+        specs: [{ void: 'quiet' }, { void: 'quiet' }, {}],
+        attemptLimit: 2,
+      }),
+    ),
+    false,
+  )
+  assert.equal(validEligibility({ ...baseline, requestedRuns: 2 }), false)
+  assert.equal(
+    validEligibility({ ...baseline, attemptLimit: undefined }),
+    false,
+  )
+  // Contamination that excludes nothing before the first sample voids an
+  // attempt; a window reaching the first sample excludes it instead.
+  const beforeFirst = (time, user, idle) => {
+    const cut = fixture({ seconds: 10 })
+    cut.eligibility.observations.splice(12, 0, {
+      time,
+      epochMs: time,
+      stage: 'measurement',
+      logicalCpus: 1,
+      cpuCounters: [{ user, nice: 0, sys: 0, idle, irq: 0 }],
+      cpuBusyPercent: 10,
+      load1: 0.1,
+      memoryPressure: 1,
+      buildProcesses: [{ pid: 99, executable: '/cargo' }],
+    })
+    cut.runs[0].host.contaminations.unshift({
+      time,
+      epochMs: time,
+      reasons: ['build-process-presence'],
+    })
+    return cut
+  }
+  const touching = beforeFirst(11500, 115, 1035),
+    reaching = beforeFirst(11600, 116, 1044)
+  assert.equal(compare(touching, touching).verdict, 'invalid')
+  assert.equal(compare(reaching, reaching).kind, 'A/A')
+  assert.equal(
+    validEligibility({
+      ...reaching,
+      runs: [{ ...reaching.runs[0], samples: [] }],
+    }),
+    false,
+  )
+  assert.match(
+    compare(baseline, { ...baseline, schema: 'webview-replay-v11' }).reason,
+    /webview-replay-v11 is not webview-replay-v12/,
+  )
+})
+
+const rowIn = (x, attempt, k) =>
+  x.eligibility.observations.find(
+    (row) =>
+      row.time === x.eligibility.windows[attempt].started + (12 + k) * 1000,
+  )
+
+test('the floors are decided on every observation up to hostEnded', () => {
+  const inFlight = (x) =>
+    x.eligibility.observations.filter((row) => row.time % 1000 !== 800)
+  const accepted = fixture({
+    seconds: 10,
+    specs: [{ contaminated: [12, 22], late: true }],
+  })
+  const run = accepted.runs[0]
+  const landed = accepted.eligibility.observations
+  // Both phases sit exactly at the floor while the last observation is in flight.
+  assert.equal(admission(run, inFlight(accepted), 10).failure, null)
+  assert.deepEqual(
+    ['hidden', 'restored'].map(
+      (phase) =>
+        admission(run, inFlight(accepted), 10).stats[`${phase}/webview`]
+          .coverage,
+    ),
+    [0.8, 0.8],
+  )
+  const final = admission(run, landed, 10)
+  assert.equal(final.failure, 'host-measurement-coverage-incomplete')
+  assert.equal(final.accepted, false)
+  assert.equal(final.stats['restored/webview'].coverage, 0.7)
+  // A report that still accepted it is invalid; voided, the next attempt counts.
+  assert.equal(compare(accepted, accepted).verdict, 'invalid')
+  const voided = fixture({
+    seconds: 10,
+    specs: [{ void: 'coverage', contaminated: [12, 22], late: true }, {}],
+  })
+  assert.equal(voided.attempts[0].host.status, 'excluded')
+  assert.equal(compare(voided, voided).kind, 'A/A')
+  assert.deepEqual(
+    voided.runs.map((r) => r.attempt),
+    [2],
+  )
+})
+
+test('a void with complete marks is judged alike by harness and comparator', () => {
+  // (A) The observer fell silent: void by policy although the floors pass.
+  for (const [gap, outcome] of [
+    [30, 'stale'],
+    ['last', 'fault'],
+  ]) {
+    const stale = fixture({ seconds: 20, specs: [{ void: 'stale', gap }, {}] })
+    assert.equal(stale.attempts[0].marks.length, 7)
+    assert.equal(attemptHostOutcome(stale, 0), outcome)
+    assert.equal(validEligibility(stale), true)
+    assert.equal(compare(stale, stale).kind, 'A/A')
+    // Under another label the same evidence is rejected.
+    const mislabelled = structuredClone(stale)
+    mislabelled.attempts[0].host.reasons = [
+      'host-measurement-coverage-incomplete',
+    ]
+    assert.equal(compare(mislabelled, mislabelled).verdict, 'invalid')
+  }
+  // (B) A void names the structural check that failed.
+  const fault = fixture({ seconds: 10, specs: [{}, {}] })
+  rowIn(fault, 0, 4).buildProcesses.push({ pid: 7, executable: '/rustc' })
+  assert.equal(attemptHostFault(fault, 0), 'host-contamination-unrecorded')
+  assert.equal(attemptHostOutcome(fault, 0), null)
+  assert.equal(compare(fault, fault).verdict, 'invalid')
+  const voidWith = (reason) => {
+    const x = structuredClone(fault)
+    // A voided attempt carries its whole run.
+    const [first] = x.runs
+    Object.assign(x.attempts[0], first, {
+      accepted: false,
+      ok: false,
+      error: `Performance sample excluded: ${reason}`,
+    })
+    x.attempts[0].host = {
+      ...first.host,
+      status: 'excluded',
+      reasons: [reason],
+    }
+    x.runs.shift()
+    x.attempts[1].slot = x.runs[0].slot = 0
+    x.requestedRuns = 1
+    return x
+  }
+  const named = voidWith('host-contamination-unrecorded')
+  assert.equal(attemptHostOutcome(named, 0), 'fault')
+  assert.equal(validEligibility(named), true)
+  assert.equal(compare(named, named).kind, 'A/A')
+  for (const other of [
+    'host-measurement-coverage-incomplete',
+    'host-observation-stale',
+  ]) {
+    const wrongly = voidWith(other)
+    assert.equal(attemptHostOutcome(wrongly, 0), null)
+    assert.equal(compare(wrongly, wrongly).verdict, 'invalid')
+  }
+})
+
+test('progress reporting can never fail a measurement', async () => {
+  const directory = mkdtempSync('/tmp/cvr-host-notify-')
+  try {
+    const host = monitorHost(directory, () => {
+      throw new Error('x')
+    })
+    const abort = new AbortController()
+    // The first poll has no CPU delta and is reported as "not quiet".
+    const timer = setTimeout(() => abort.abort(), 500)
+    // Without the guard the notification error escapes `quiet`.
+    await assert.rejects(host.quiet(abort.signal), { name: 'AbortError' })
+    clearTimeout(timer)
+    const evidence = await host.stop({
+      attempts: [],
+      runs: [],
+      requestedRuns: 1,
+    })
+    assert.equal(evidence.error, undefined)
+    assert.ok(evidence.observations.length >= 1)
+  } finally {
+    rmSync(directory, { recursive: true })
+  }
+})
+
+test('every attempt is counted exactly once in the summary', () => {
+  const retried = fixture({
+    seconds: 10,
+    specs: [{ void: 'quiet' }, { void: 'presample' }, {}],
+  })
+  assert.deepEqual(attemptCounts(retried), {
+    accepted: 1,
+    voided: 2,
+    failed: 0,
+  })
+  // A failure before launch (for example a locked console) is a failed attempt.
+  const locked = fixture({ seconds: 10, specs: [{}] })
+  Object.assign(locked.attempts[0], {
+    launched: false,
+    accepted: false,
+    host: { status: 'eligible', reasons: [], contaminations: [] },
+    error: 'Environment unavailable: an unlocked graphical session is required',
+  })
+  locked.runs = []
+  assert.deepEqual(attemptCounts(locked), {
+    accepted: 0,
+    voided: 0,
+    failed: 1,
+  })
+  assert.match(
+    attemptLines(locked)[0],
+    /#1 run 1 failed; not launched; -; Environment unavailable/,
+  )
+  assert.equal(
+    attemptSummary(locked),
+    'Attempts (at most 1 per run, 1 run(s) requested): 1 = accepted 0 + voided by host policy 0 + failed 1',
+  )
+  assert.ok(markdown(locked).includes(`${attemptSummary(locked)}.`))
 })
 
 test('host process detector reads untruncated final executable paths and joins Node arguments by PID', () => {

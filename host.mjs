@@ -19,7 +19,7 @@ import { isDeepStrictEqual, promisify } from 'node:util'
 const execute = promisify(execFile)
 const lock = '/tmp/cvr-harness-native.lock'
 export const hostPolicy = Object.freeze({
-  method: 'whole-host-capacity-and-build-presence-v2',
+  method: 'whole-host-capacity-and-build-presence-v3',
   processDetector:
     'ps-wide-final-executable-column-and-pid-joined-node-args-v1',
   pollMs: 1000,
@@ -30,8 +30,12 @@ export const hostPolicy = Object.freeze({
   maxCpuBusyPercent: 25,
   maxLoad1PerCpu: 0.5,
   memoryPressure: 1,
-  automaticRetries: 0,
-  contamination: 'exclude-command-and-abort-owned-run',
+  cleanCoverageFloor: 0.8,
+  cleanContinuousMs: 60000,
+  automaticRetries:
+    'bounded --attempts, first valid attempt per requested run, host exclusions only',
+  contamination:
+    'exclude-overlapping-samples; void before the first sample or below the clean-coverage floor',
   buildPresence: 'cargo/rustc/C-and-linker/make/ninja/node-build-tools',
 })
 const alive = (pid) => {
@@ -240,7 +244,29 @@ async function observe(previousCounters, stage) {
   }
   return row
 }
-export function monitorHost(output) {
+export function contaminationDetail(row) {
+  return [
+    ...new Set(row.buildProcesses.map((p) => basename(p.executable))),
+    ...(row.cpuBusyPercent > hostPolicy.maxCpuBusyPercent
+      ? [`cpu=${row.cpuBusyPercent.toFixed(1)}%`]
+      : []),
+  ].join(',')
+}
+// A contaminated observation excludes the samples whose one-second CPU
+// interval overlaps its own: the sample taken during it and the next one.
+export function contaminatedSamples(samples, observations) {
+  const covered = observations.flatMap((row, i) =>
+    row.stage === 'measurement' && hostReasons(row, observations[i - 1]).length
+      ? [[observations[i - 1]?.time ?? -Infinity, row.time + hostPolicy.pollMs]]
+      : [],
+  )
+  return new Set(
+    samples.filter((sample) =>
+      covered.some(([from, to]) => to > sample.time && from < sample.time),
+    ),
+  )
+}
+export function monitorHost(output, notify = () => {}) {
   const evidence = {
     policy: hostPolicy,
     status: 'pending',
@@ -255,15 +281,43 @@ export function monitorHost(output) {
   let stage = 'quiet',
     stopped = false,
     pending,
-    lastQuiet = null
+    lastQuiet,
+    current = null,
+    settled = true,
+    observing = null,
+    observingSince = null
+  // Progress reporting is best-effort: it can never fail a measurement.
+  const emit = (event) => {
+    try {
+      notify(event)
+    } catch {}
+  }
+  const exclude = (reasons) => {
+    current.status = 'excluded'
+    current.reasons = [...new Set([...current.reasons, ...reasons])]
+    return new Error(
+      `Performance sample excluded: ${current.reasons.join(', ')}`,
+    )
+  }
   const record = async () => {
     const row = await observe(evidence.observations.at(-1)?.cpuCounters, stage)
     const reasons = hostReasons(row, evidence.observations.at(-1))
     row.reasons = reasons
+    row.attempt = current?.attempt
     evidence.observations.push(row)
     if (row.stage === 'measurement' && reasons.length) {
-      evidence.status = 'excluded'
-      evidence.reasons = [...new Set([...evidence.reasons, ...reasons])]
+      const contamination = { time: row.time, epochMs: row.epochMs, reasons }
+      current.contaminations.push(contamination)
+      const limit = current.firstSample ?? current.measuredFrom
+      emit({
+        type: 'contamination',
+        row,
+        contamination,
+        // Before the first sample nothing can be excluded: the attempt is void.
+        early:
+          limit === undefined ||
+          contamination.time + hostPolicy.pollMs <= limit,
+      })
     }
     appendFileSync(
       `${output}/host-observations.jsonl`,
@@ -273,14 +327,18 @@ export function monitorHost(output) {
   pending = (async () => {
     while (!stopped) {
       const start = performance.now()
+      observingSince = start
+      observing = record()
       try {
-        await record()
+        await observing
       } catch (error) {
         evidence.status = 'excluded'
         evidence.reasons.push('host-observer-unavailable')
         evidence.error = String(error)
         stopped = true
       }
+      observing = null
+      observingSince = null
       if (!stopped)
         await sleep(
           Math.max(1, hostPolicy.pollMs - (performance.now() - start)),
@@ -292,11 +350,20 @@ export function monitorHost(output) {
     async quiet(signal) {
       stage = 'quiet'
       lastQuiet = null
+      settled = false
+      current = {
+        attempt: evidence.windows.length + 1,
+        status: 'pending',
+        reasons: [],
+        contaminations: [],
+      }
       const started = performance.now()
       const window = { started, accepted: false }
       evidence.windows.push(window)
+      let notified = started - 10000,
+        lastReasons = ''
       while (performance.now() - started < hostPolicy.maxWaitMs) {
-        if (evidence.status === 'excluded')
+        if (evidence.error)
           throw new Error(
             `Performance sample excluded: ${evidence.reasons.join(', ')}`,
           )
@@ -312,52 +379,105 @@ export function monitorHost(output) {
             window.ended = latest.time
             window.accepted = true
             stage = 'measurement'
+            emit({ type: 'quiet', window })
             return
           }
         } else lastQuiet = null
+        if (
+          latest?.stage === 'quiet' &&
+          (latest.time - notified >= 10000 ||
+            (latest.reasons.length && latest.reasons.join() !== lastReasons))
+        ) {
+          notified = latest.time
+          lastReasons = latest.reasons.join()
+          emit({
+            type: 'quiet-wait',
+            row: latest,
+            waited: latest.time - started,
+            quiet: lastQuiet === null ? 0 : latest.time - lastQuiet,
+          })
+        }
         await sleep(100, undefined, { signal })
       }
-      evidence.status = 'excluded'
-      evidence.reasons.push('quiet-window-timeout')
       window.ended = performance.now()
-      throw new Error('Performance sample excluded: quiet-window-timeout')
+      throw exclude(['quiet-window-timeout'])
+    },
+    // From the foreground start on, a contaminated observation excludes
+    // samples instead of voiding the attempt; the cut is the first sample.
+    measuring(time) {
+      current.measuredFrom = time
+    },
+    sampled(time) {
+      current.firstSample = time
     },
     check() {
-      const latest = evidence.observations.at(-1)
-      if (
-        stage === 'measurement' &&
-        (!latest || performance.now() - latest.time > hostPolicy.maxGapMs)
-      ) {
-        evidence.status = 'excluded'
-        if (!evidence.reasons.includes('host-observation-stale'))
-          evidence.reasons.push('host-observation-stale')
-      }
-      if (evidence.status === 'excluded')
+      if (evidence.error)
         throw new Error(
           `Performance sample excluded: ${evidence.reasons.join(', ')}`,
         )
+      if (settled) return
+      const limit = current.firstSample ?? current.measuredFrom
+      const early =
+        limit === undefined
+          ? current.contaminations
+          : current.contaminations.filter(
+              (contamination) =>
+                contamination.time + hostPolicy.pollMs <= limit,
+            )
+      if (early.length) throw exclude(early.flatMap((c) => c.reasons))
+      // The observer is silent when no observation started within maxGap;
+      // a slow `ps` that is still running is not silence.
+      if (
+        stage === 'measurement' &&
+        performance.now() -
+          (observingSince ?? evidence.observations.at(-1)?.time ?? -Infinity) >
+          hostPolicy.maxGapMs
+      )
+        throw exclude(['host-observation-stale'])
     },
     cleanup() {
       stage = 'cleanup'
     },
+    // Resolves once an observation that started before `cleanup` has landed,
+    // so an attempt is judged on every observation up to `hostEnded`.
+    async flush() {
+      await observing?.catch(() => {})
+    },
+    settle() {
+      settled = true
+      if (current.status === 'pending') current.status = 'eligible'
+      return current
+    },
     async stop(report) {
       stopped = true
       await pending
-      if (evidence.status !== 'excluded')
-        evidence.status =
-          evidence.windows.length &&
-          evidence.windows.every((window) => window.accepted)
-            ? 'eligible'
-            : 'excluded'
-      if (evidence.status === 'excluded' && !evidence.reasons.length)
-        evidence.reasons.push('no-complete-quiet-window')
-      if (
-        evidence.status === 'eligible' &&
-        !validEligibility({ ...report, eligibility: evidence })
+      const voided = report.attempts.filter(
+        (attempt) => attempt.host?.status === 'excluded',
+      )
+      const failed = report.attempts.filter(
+        (attempt) => !attempt.accepted && attempt.host?.status !== 'excluded',
+      )
+      if (evidence.error) evidence.status = 'excluded'
+      else if (failed.length) evidence.status = 'eligible'
+      else if (
+        report.runs.length === report.requestedRuns &&
+        report.runs.every((run) => run.ok)
       ) {
-        evidence.status = 'excluded'
-        evidence.reasons.push('host-measurement-coverage-incomplete')
-      }
+        evidence.status = 'eligible'
+        if (!validEligibility(report)) {
+          evidence.status = 'excluded'
+          evidence.reasons.push('host-measurement-coverage-incomplete')
+        }
+      } else
+        [evidence.status, evidence.reasons] = [
+          'excluded',
+          [
+            ...new Set([
+              'accepted-runs-incomplete',
+              ...voided.flatMap((attempt) => attempt.host.reasons),
+            ]),
+          ],
+        ]
       writeFileSync(
         `${output}/host-observations.json`,
         JSON.stringify(evidence, null, 2),
@@ -365,6 +485,142 @@ export function monitorHost(output) {
       return evidence
     },
   }
+}
+const attemptRun = (report, attempt) =>
+  attempt.accepted
+    ? report.runs.find((run) => run.attempt === attempt.attempt)
+    : attempt
+const measurementRows = (e, begin, end) =>
+  e.observations.filter((row) => row.time >= begin && row.time <= end)
+const reasonsOf = (row, e) =>
+  hostReasons(row, e.observations[e.observations.indexOf(row) - 1])
+// Structural faults of a launched attempt's host evidence. A void records the
+// check that failed, and the comparator accepts such a void on that name.
+export function attemptHostFault(report, index) {
+  const e = report.eligibility
+  const a = report.attempts[index]
+  const w = e.windows[index]
+  if (!a?.host || !w) return 'host-attempt-malformed'
+  const run = attemptRun(report, a)
+  const begin = run?.hostStarted,
+    end = run?.hostEnded
+  if (!w.accepted) return 'host-window-unaccepted'
+  if (!(end > begin)) return 'host-run-time-invalid'
+  if (w.ended > begin || begin - w.ended > hostPolicy.maxGapMs)
+    return 'host-quiet-window-detached'
+  if (
+    index &&
+    w.started <
+      (report.attempts[index - 1].launched
+        ? attemptRun(report, report.attempts[index - 1]).hostEnded
+        : e.windows[index - 1].ended)
+  )
+    return 'host-attempts-overlap'
+  const rows = measurementRows(e, begin, end)
+  if (!(rows.length > 1 && rows.every((row) => row.stage === 'measurement')))
+    return 'host-observation-stage'
+  if (
+    !(
+      Array.isArray(run.samples) &&
+      run.samples.every(
+        (sample) =>
+          Number.isFinite(sample.time) &&
+          sample.time >= begin &&
+          sample.time <= end,
+      )
+    )
+  )
+    return 'host-samples-outside-observation'
+  if (rows[0].time - begin > hostPolicy.maxGapMs) return 'host-observation-late'
+  if (end - rows.at(-1).time > hostPolicy.maxGapMs)
+    return 'host-observation-stale'
+  if (
+    !isDeepStrictEqual(
+      a.host.contaminations,
+      rows
+        .map((row) => ({
+          time: row.time,
+          epochMs: row.epochMs,
+          reasons: reasonsOf(row, e),
+        }))
+        .filter((row) => row.reasons.length),
+    )
+  )
+    return 'host-contamination-unrecorded'
+  return null
+}
+function earlyContamination(report, index) {
+  const e = report.eligibility
+  const a = report.attempts[index]
+  const run = attemptRun(report, a)
+  const rows = measurementRows(e, run.hostStarted, run.hostEnded)
+  // The cut is the first collected sample, or the foreground start when none
+  // was collected.
+  const limit = run.samples[0]?.time ?? a.host.measuredFrom
+  return [
+    ...new Set(
+      rows
+        .filter(
+          (row) =>
+            reasonsOf(row, e).length &&
+            (limit === undefined || row.time + hostPolicy.pollMs <= limit),
+        )
+        .flatMap((row) => reasonsOf(row, e)),
+    ),
+  ]
+}
+// Why an attempt ended as it did, as far as the raw observations can tell:
+// 'accepted', 'quiet' (nothing launched), 'fault' (structural, named),
+// 'early' (contamination before the first sample), 'stale' (a silent
+// observer) or 'coverage' (the floors; the comparator rechecks the samples).
+// null means the recorded outcome contradicts the evidence.
+export function attemptHostOutcome(report, index) {
+  const e = report.eligibility
+  const a = report.attempts[index]
+  const w = e.windows[index]
+  if (
+    !a?.host ||
+    !Array.isArray(a.host.reasons) ||
+    !Array.isArray(a.host.contaminations) ||
+    !w
+  )
+    return null
+  if (!a.launched)
+    return !a.accepted &&
+      w.accepted === false &&
+      Number.isFinite(w.ended) &&
+      a.host.status === 'excluded' &&
+      a.host.reasons.includes('quiet-window-timeout')
+      ? 'quiet'
+      : null
+  const run = attemptRun(report, a)
+  if (a.accepted)
+    return a.host.status === 'eligible' &&
+      !a.host.reasons.length &&
+      run?.ok === true &&
+      attemptHostFault(report, index) === null &&
+      !earlyContamination(report, index).length
+      ? 'accepted'
+      : null
+  if (a.host.status !== 'excluded' || run?.ok === true) return null
+  const fault = attemptHostFault(report, index)
+  if (fault) return a.host.reasons[0] === fault ? 'fault' : null
+  const rows = measurementRows(e, run.hostStarted, run.hostEnded)
+  // A silent observer leaves a gap longer than maxGap between observations.
+  if (a.host.reasons[0] === 'host-observation-stale')
+    return rows.some(
+      (row, i) => i && row.time - rows[i - 1].time > hostPolicy.maxGapMs,
+    )
+      ? 'stale'
+      : null
+  const early = earlyContamination(report, index)
+  if (early.length)
+    return early.every((reason) => a.host.reasons.includes(reason))
+      ? 'early'
+      : null
+  return a.host.reasons[0] === 'host-measurement-coverage-incomplete'
+    ? 'coverage'
+    : null
 }
 export function validEligibility(report) {
   const e = report?.eligibility
@@ -376,7 +632,14 @@ export function validEligibility(report) {
     e.reasons.length ||
     !Array.isArray(e.observations) ||
     !Array.isArray(e.windows) ||
-    e.windows.length !== report.runs?.length
+    !Array.isArray(report.attempts) ||
+    !Array.isArray(report.runs) ||
+    !Number.isInteger(report.requestedRuns) ||
+    report.requestedRuns < 1 ||
+    !Number.isInteger(report.attemptLimit) ||
+    report.attemptLimit < 1 ||
+    e.windows.length !== report.attempts.length ||
+    report.runs.length !== report.requestedRuns
   )
     return false
   if (
@@ -399,11 +662,11 @@ export function validEligibility(report) {
     return false
   if (
     !e.windows.every((w) => {
+      if (w?.accepted !== true) return true
       const rows = e.observations.filter(
         (row) => row.time >= w.quietStarted && row.time <= w.ended,
       )
       return (
-        w.accepted === true &&
         Number.isFinite(w.started) &&
         Number.isFinite(w.quietStarted) &&
         w.quietStarted >= w.started &&
@@ -422,43 +685,25 @@ export function validEligibility(report) {
     })
   )
     return false
-  return (
-    e.observations.every(
-      (row, i) =>
-        row.stage !== 'measurement' ||
-        hostReasons(row, e.observations[i - 1]).length === 0,
-    ) &&
-    report.runs.every((run, i) => {
-      const window = e.windows[i]
-      const begin = run.hostStarted,
-        end = run.hostEnded
-      const rows = e.observations.filter(
-        (row) => row.time >= begin && row.time <= end,
-      )
-      return (
-        Number.isFinite(begin) &&
-        Number.isFinite(end) &&
-        end > begin &&
-        window.ended <= begin &&
-        begin - window.ended <= hostPolicy.maxGapMs &&
-        (!i || window.started >= report.runs[i - 1].hostEnded) &&
-        rows.length > 1 &&
-        rows.every(
-          (row) =>
-            row.stage === 'measurement' &&
-            hostReasons(row, e.observations[e.observations.indexOf(row) - 1])
-              .length === 0,
-        ) &&
-        Array.isArray(run.samples) &&
-        run.samples.every(
-          (sample) =>
-            Number.isFinite(sample.time) &&
-            sample.time >= begin &&
-            sample.time <= end,
-        ) &&
-        rows[0].time - begin <= hostPolicy.maxGapMs &&
-        end - rows.at(-1).time <= hostPolicy.maxGapMs
-      )
-    })
-  )
+  let accepted = 0
+  for (const [i, a] of report.attempts.entries()) {
+    if (
+      !a ||
+      a.attempt !== i + 1 ||
+      a.slot !== accepted ||
+      a.slot >= report.requestedRuns ||
+      attemptHostOutcome(report, i) === null
+    )
+      return false
+    if (a.accepted) {
+      if (report.runs[accepted]?.attempt !== a.attempt) return false
+      accepted++
+    }
+  }
+  return Array.from(
+    { length: report.requestedRuns },
+    (_, slot) =>
+      report.attempts.filter((a) => a.slot === slot).length <=
+      report.attemptLimit,
+  ).every(Boolean)
 }

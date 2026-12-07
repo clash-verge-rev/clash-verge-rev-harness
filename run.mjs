@@ -6,6 +6,7 @@ import {
   openSync,
   closeSync,
   realpathSync,
+  renameSync,
 } from 'node:fs'
 import { createServer, createConnection } from 'node:net'
 import { resolve } from 'node:path'
@@ -30,12 +31,15 @@ import {
   isolationResult,
 } from './isolation.mjs'
 import {
+  admission,
+  attemptLines,
+  attemptSummary,
+  cleanStats,
+  coverageFailure,
   delta,
-  summarize,
   markdown,
   phases,
   roles,
-  validStats,
   validWorkload,
   replayValues,
   SCHEMA,
@@ -43,7 +47,15 @@ import {
   validVisibility,
   validDelivery,
 } from './report.mjs'
-import { acquireMeasurement, hostPolicy, monitorHost } from './host.mjs'
+import {
+  acquireMeasurement,
+  attemptHostFault,
+  attemptHostOutcome,
+  contaminationDetail,
+  contaminatedSamples,
+  hostPolicy,
+  monitorHost,
+} from './host.mjs'
 import { fixture, workload } from './workload.mjs'
 
 const { values } = parseArgs({
@@ -55,6 +67,7 @@ const { values } = parseArgs({
     output: { type: 'string', default: `target/perf/runs/${Date.now()}` },
     binary: { type: 'string', default: 'target/perf/build/clash-verge' },
     repeat: { type: 'string', default: '3' },
+    attempts: { type: 'string', default: '1' },
     seconds: { type: 'string', default: '20' },
     warmup: { type: 'string', default: '10' },
     'fail-phase': { type: 'string' },
@@ -72,7 +85,8 @@ const { default: WebSocket } = await driver.load('ws')
 const { WebSocketServer } = WebSocket
 const seconds = Number(values.seconds),
   warmup = Number(values.warmup),
-  repeat = Number(values.repeat)
+  repeat = Number(values.repeat),
+  attempts = Number(values.attempts)
 const workloadContract = workload(values.scenario, values.layer, values.profile)
 const { replayMs } = workloadContract
 if (!['physical', 'virtual'].includes(values.display))
@@ -110,13 +124,17 @@ function checkConsole() {
 }
 const consoleLocked = checkConsole()
 if (
-  ![seconds, warmup, repeat].every(Number.isFinite) ||
+  ![seconds, warmup, repeat, attempts].every(Number.isFinite) ||
   seconds < 5 ||
   warmup < 2 ||
   repeat < 1 ||
-  !Number.isInteger(repeat)
+  !Number.isInteger(repeat) ||
+  !Number.isInteger(attempts) ||
+  attempts < 1
 )
-  throw new Error('Require seconds >= 5, warmup >= 2, integer repeat >= 1')
+  throw new Error(
+    'Require seconds >= 5, warmup >= 2, integer repeat >= 1, integer attempts >= 1',
+  )
 const phaseTargets = phases.map(
   (_, i) =>
     Math.ceil(((warmup + 5) * 1000) / replayMs) +
@@ -196,6 +214,9 @@ const report = {
           : 'deterministic-v2, no prefill, fixture source, bounded history, connection turnover every 10 snapshots',
     automation: automationIdentity,
   },
+  requestedRuns: repeat,
+  attemptLimit: attempts,
+  attempts: [],
   runs: [],
 }
 report.units = {
@@ -223,6 +244,125 @@ for (const signal of ['SIGINT', 'SIGTERM'])
   })
 const assert = (value, reason) => {
   if (!value) throw new Error(reason)
+}
+// A window that left the visible active Space does not recover by itself;
+// name that cause instead of a generic freshness failure.
+const spaceError = (phase, s) =>
+  phase !== 'hidden' && (s?.occluded === true || s?.activeSpace === false)
+    ? `${phase}: measurement window is occluded or outside the active Space (occluded=${s.occluded}, activeSpace=${s.activeSpace}); not retried`
+    : null
+// One line per state change on stderr and an atomically replaced progress
+// file, so a quiet wait or a voided attempt is visible while it happens.
+const progressFile = `${output}/progress.json`
+// An accepted attempt is serialized once, as a run.
+const summary = () =>
+  JSON.stringify(
+    {
+      ...report,
+      attempts: report.attempts.map((attempt) =>
+        attempt.accepted
+          ? {
+              attempt: attempt.attempt,
+              slot: attempt.slot,
+              accepted: true,
+              launched: attempt.launched,
+              host: attempt.host,
+            }
+          : attempt,
+      ),
+    },
+    null,
+    2,
+  )
+const started = Date.now()
+const header = {
+  schema: `${SCHEMA}-progress`,
+  startedAt: new Date(started).toISOString(),
+  scenario: `${values.scenario}/${values.layer}`,
+  profile: values.profile,
+  seconds,
+  warmup,
+  runs: repeat,
+  attempts,
+}
+let progress = { ...header, state: 'starting' }
+// Progress reporting is best-effort: a failed write or notification is
+// reported on stderr and never fails the measurement.
+const save = (state, detail = {}) => {
+  progress = {
+    ...header,
+    ...detail,
+    state,
+    elapsedMs: Date.now() - started,
+    updatedAt: new Date().toISOString(),
+    attempts: attemptLines(report),
+  }
+  try {
+    writeFileSync(`${progressFile}.tmp`, JSON.stringify(progress, null, 2))
+    renameSync(`${progressFile}.tmp`, progressFile)
+  } catch (error) {
+    console.error(`progress.json not updated: ${String(error)}`)
+  }
+}
+const status = (state, detail = {}) => {
+  try {
+    save(state, detail)
+    statusLine(state, detail)
+  } catch (error) {
+    console.error(`progress not reported: ${String(error)}`)
+  }
+}
+const statusLine = (state, detail) => {
+  const current = report.attempts.at(-1)
+  console.error(
+    `[+${Math.round(progress.elapsedMs / 1000)}s] attempt ${current ? `${current.attempt}/${attempts} run ${current.slot + 1}/${repeat}` : `0/${attempts}`} ${state} ${Object.entries(
+      detail,
+    )
+      .filter(
+        ([, v]) =>
+          v !== '' && ['string', 'number', 'boolean'].includes(typeof v),
+      )
+      .map(([k, v]) => `${k}=${v}`)
+      .join(' ')}`,
+  )
+}
+const phaseNow = (run) =>
+  run?.samples?.at(-1)?.phase ??
+  run?.marks?.findLast((m) => phases.includes(m.name))?.name ??
+  (run?.marks?.length ? 'ready' : 'startup')
+const described = (reasons, row) =>
+  `${reasons.join('+')}${
+    contaminationDetail(row) ? `(${contaminationDetail(row)})` : ''
+  }`
+const onHost = (event) => {
+  const run = report.attempts.at(-1)
+  if (event.type === 'quiet')
+    status('quiet accepted', {
+      waited: `${((event.window.ended - event.window.started) / 1000).toFixed(1)}s`,
+    })
+  else if (event.type === 'quiet-wait') {
+    const { row, waited, quiet } = event
+    status('waiting for quiet', {
+      waited: `${(Math.max(0, waited) / 1000).toFixed(0)}s`,
+      quiet: `${(quiet / 1000).toFixed(0)}s/${hostPolicy.quietMs / 1000}s`,
+      locked: readConsole() ? 'yes' : 'no',
+      load: row.load1?.toFixed(2) ?? 'na',
+      busy: row.buildProcesses?.length ?? 'na',
+      cpu: row.cpuBusyPercent?.toFixed(1) ?? 'na',
+      ...(row.reasons.length ? { notQuiet: described(row.reasons, row) } : {}),
+    })
+  } else if (event.type === 'contamination') {
+    const { row, contamination } = event
+    status('contaminated', {
+      after: `${((row.time - (run?.hostStarted ?? row.time)) / 1000).toFixed(1)}s`,
+      phase: phaseNow(run),
+      reasons: contamination.reasons.join('+'),
+      detail: contaminationDetail(row),
+      effect: event.early
+        ? 'voiding the attempt: contamination before the first sample'
+        : 'excluding overlapping samples',
+    })
+  }
 }
 const drawn = (s) => s.now >= s.draw && s.now - s.draw < 2500
 const marker = (s) => ({
@@ -275,31 +415,57 @@ try {
     display = await startDisplay(output, `${output}/sample`)
     report.displayOwner = display.owner
   }
-  host = monitorHost(output)
+  host = monitorHost(output, onHost)
   report.eligibility = host.evidence
-  for (let iteration = 0; iteration < repeat && !interrupted; iteration++) {
+  status('starting')
+  // One attempt per iteration; an accepted run advances the slot, a host
+  // exclusion spends another attempt and anything else ends the command.
+  let runSlot = 0,
+    count = 0
+  for (; runSlot < repeat && count < attempts && !interrupted; count++) {
     host.check()
-    await host.quiet(abort.signal)
-    display?.verify()
-    const hostStarted = performance.now()
-    const initialLocked = checkConsole()
-    const token = randomUUID(),
-      port = await freePort()
     const run = {
-      token,
-      hostStarted,
+      attempt: report.attempts.length + 1,
+      slot: runSlot,
+      accepted: false,
+      launched: false,
       ok: false,
       samples: [],
       observations: [],
-      consoleStates: [
-        { name: 'initial', locked: initialLocked, time: Date.now() },
-      ],
+      consoleStates: [],
       marks: [],
       stats: {},
       cleanup: {},
       replay: { sent: 0, maxLateMs: 0 },
     }
-    report.runs.push(run)
+    report.attempts.push(run)
+    try {
+      await host.quiet(abort.signal)
+    } catch (error) {
+      run.host = host.settle()
+      run.error = String(error)
+      if (run.host.status !== 'excluded') interrupted = true
+      status(
+        run.host.status === 'excluded' ? 'voided' : 'failed',
+        run.host.status === 'excluded'
+          ? { reason: run.host.reasons.join(',') }
+          : { error: run.error },
+      )
+      continue
+    }
+    display?.verify()
+    const hostStarted = performance.now()
+    const initialLocked = checkConsole()
+    const token = randomUUID(),
+      port = await freePort()
+    Object.assign(run, {
+      launched: true,
+      token,
+      hostStarted,
+      consoleStates: [
+        { name: 'initial', locked: initialLocked, time: Date.now() },
+      ],
+    })
     const replay = new WebSocketServer({ host: '127.0.0.1', port: 0 })
     await new Promise((done) => replay.on('listening', done))
     let sequence = 0,
@@ -348,7 +514,7 @@ try {
         ),
       )
     }
-    const log = openSync(`${output}/${iteration + 1}.log`, 'w')
+    const log = openSync(`${output}/${run.attempt}.log`, 'w')
     const child = spawn(binary, [], {
       env: {
         ...process.env,
@@ -366,11 +532,6 @@ try {
       stdio: ['ignore', log, log],
     })
     closeSync(log)
-    if (child.pid)
-      writeFileSync(
-        `${output}/child-${iteration + 1}.json`,
-        JSON.stringify({ pid: child.pid }),
-      )
     let browser, childError, previous, mainStart
     const identities = {}
     child.on('error', (error) => {
@@ -478,7 +639,7 @@ try {
       if (!identities.webview) {
         run.initialAttribution = collect([value.webview])[0]
         writeFileSync(
-          `${output}/child-${iteration + 1}-webview.json`,
+          `${output}/child-${run.attempt}-webview.json`,
           JSON.stringify({ pid: value.webview }),
         )
         identify('webview', run.initialAttribution)
@@ -495,6 +656,14 @@ try {
     }
     try {
       mainStart = collect([child.pid])[0].start
+      // From here on the finally owns termination, so every fallible
+      // statement after `spawn` lives inside this try.
+      status('launched', { pid: child.pid ?? 'unavailable' })
+      if (child.pid)
+        writeFileSync(
+          `${output}/child-${run.attempt}.json`,
+          JSON.stringify({ pid: child.pid }),
+        )
       const deadline = Date.now() + 30000
       while (true) {
         assert(
@@ -594,12 +763,13 @@ try {
       report.contract.viewport = viewport
       if (values['capture-smoke']) {
         writeFileSync(
-          `${output}/owned-webview-${iteration + 1}.png`,
+          `${output}/owned-webview-${run.attempt}.png`,
           Buffer.from(await browser.takeScreenshot(), 'base64'),
         )
       }
       run.marks.push({ name: 'ready', time: Date.now() })
       const readyAt = performance.now()
+      status('ready', { warmupSeconds: warmup })
       assert(
         phaseTargets[0] - (await checked()).received >=
           (warmup * 1000) / replayMs,
@@ -620,20 +790,26 @@ try {
         // The Home canvas is still unmounted at the first observation after
         // `show`, so `draw` is absent and must not be treated as stale.
         const beforeDraw = Number.isFinite(s.draw) ? s.draw : 0
-        await browser.waitUntil(
-          async () => {
-            s = await checked('state', true)
-            return (
-              validVisibility({ phase, ...s }) &&
-              (phase === 'hidden' || (s.draw > beforeDraw && drawn(s)))
-            )
-          },
-          {
-            timeout: 5000,
-            interval: 100,
-            timeoutMsg: `${phase}: window/Canvas readiness deadline`,
-          },
-        )
+        try {
+          await browser.waitUntil(
+            async () => {
+              s = await checked('state', true)
+              return (
+                validVisibility({ phase, ...s }) &&
+                (phase === 'hidden' || (s.draw > beforeDraw && drawn(s)))
+              )
+            },
+            {
+              timeout: 5000,
+              interval: 100,
+              timeoutMsg: `${phase}: window/Canvas readiness deadline`,
+            },
+          )
+        } catch (error) {
+          const reason = spaceError(phase, s)
+          if (reason) throw new Error(reason, { cause: error })
+          throw error
+        }
         const operationMs = performance.now() - operation
         const target = phaseTargets[phases.indexOf(phase)]
         await browser.waitUntil(
@@ -653,7 +829,7 @@ try {
         )
         assert(
           validObservation({ phase, ...s }),
-          `${phase}: invalid traffic observation`,
+          spaceError(phase, s) ?? `${phase}: invalid traffic observation`,
         )
         const first = s,
           start = performance.now(),
@@ -665,6 +841,7 @@ try {
             run.actualWarmupMs >= warmup * 1000,
             'insufficient actual warmup',
           )
+          host.measuring(start)
         }
         run.marks.push({
           name: phase,
@@ -676,16 +853,19 @@ try {
           deadlineIndex: firstIndex,
           senderSent: run.replay.sent,
         })
+        status('phase', { phase, samples: seconds })
         previous = {}
         if (values['fail-phase'] === phase)
           throw new Error(`injected failure at ${phase}`)
+        let lost = 0
         for (let slot = 0; slot < seconds; slot++) {
           await waitUntilDeadline(start + slot * 1000)
           s = await checked()
           run.observations.push({ phase, ...run.lastObservation })
           assert(
             validObservation({ phase, ...s }),
-            `${phase}: invalid visibility, workload or freshness`,
+            spaceError(phase, s) ??
+              `${phase}: invalid visibility, workload or freshness`,
           )
           assert(
             performance.now() - replayStarted < 600000,
@@ -710,6 +890,24 @@ try {
             performance.now() < start + Math.min(slot + 1, seconds) * 1000,
             `${phase}: observation missed a one-second sampling slot`,
           )
+          const skip = contaminatedSamples(
+            run.samples,
+            host.evidence.observations,
+          )
+          if (phase === 'foreground' && slot === 0)
+            host.sampled(run.samples[0].time)
+          lost =
+            run.samples.filter((row) => row.phase === phase && skip.has(row))
+              .length / roles.length
+          // Abandon the attempt as soon as the clean-coverage floor is out of reach.
+          if ((seconds - lost) / seconds < hostPolicy.cleanCoverageFloor)
+            throw host.exclude(['host-measurement-coverage-incomplete'])
+          if (slot % 30 === 29)
+            status('measuring', {
+              phase,
+              sample: `${slot + 1}/${seconds}`,
+              excluded: Math.round(lost),
+            })
         }
         await waitUntilDeadline(start + seconds * 1000)
         s = await checked('state', true)
@@ -720,7 +918,7 @@ try {
             validDelivery(first, s, phase) &&
             s.worker > first.worker &&
             Math.abs(s.received - first.received - expected) <= 2,
-          `${phase}: unstable or lost workload`,
+          spaceError(phase, s) ?? `${phase}: unstable or lost workload`,
         )
         if (phase !== 'hidden')
           assert(
@@ -739,6 +937,7 @@ try {
           locked: readConsole(),
           time: Date.now(),
         })
+        status('phase end', { phase, excluded: Math.round(lost) })
       }
       if (values.scenario !== 'traffic') {
         clearTimeout(timer)
@@ -773,19 +972,36 @@ try {
           },
         )
       }
-      run.stats = summarize(run.samples, seconds)
-      assert(
-        validStats(run.stats),
-        'insufficient coverage or process discontinuity',
+      run.stats = cleanStats(run.samples, seconds, host.evidence.observations)
+      const failure = coverageFailure(
+        run.stats,
+        run.samples,
+        seconds,
+        host.evidence.observations,
       )
+      if (failure === 'host-measurement-coverage-incomplete')
+        throw host.exclude([failure])
+      assert(!failure, failure)
       run.ok = true
     } catch (error) {
       run.error = String(error)
-      process.exitCode = 1
     } finally {
       run.hostEnded = performance.now()
       host.cleanup()
-      if (host.evidence.status === 'excluded') interrupted = true
+      // An observation still in flight started before hostEnded and belongs
+      // to this attempt: judge the attempt only once it has landed.
+      await host.flush()
+      // A completed attempt is re-checked, so a contamination that landed
+      // late still voids it; any other failure keeps its own reason.
+      if (run.ok)
+        try {
+          host.check()
+        } catch (error) {
+          run.ok = false
+          run.error = String(error)
+        }
+      run.host = host.settle()
+      if (host.evidence.error) interrupted = true
       await browser?.deleteSession().catch(() => {})
       try {
         if (alive() && collect([child.pid])[0].start === mainStart) {
@@ -850,19 +1066,50 @@ try {
         if (display) {
           run.cleanup.waitingForNativeShutdown = true
           writeFileSync(
-            `${output}/${iteration + 1}.json`,
+            `${output}/${run.attempt}.json`,
             JSON.stringify(run, null, 2),
           )
-          writeFileSync(
-            `${output}/summary.json`,
-            JSON.stringify(report, null, 2),
-          )
+          writeFileSync(`${output}/summary.json`, summary())
           console.error(
             'Native cleanup incomplete; retaining owned virtual display until app, WebContent and driver stop. Inspect saved cleanup evidence.',
           )
           while (!(await resourcesStopped())) await sleep(1000)
           run.cleanup.waitingForNativeShutdown = false
         }
+      }
+      // The floors are decided here, on every observation up to hostEnded.
+      const admitted = admission(run, host.evidence.observations, seconds)
+      run.stats = admitted.stats
+      if (admitted.failure) {
+        run.ok = false
+        run.error =
+          admitted.failure === 'host-measurement-coverage-incomplete'
+            ? String(host.exclude([admitted.failure]))
+            : admitted.failure
+      }
+      if (admitted.accepted && run.host.status === 'eligible') {
+        run.accepted = true
+        const index = run.attempt - 1
+        const settled = { ...report, runs: [...report.runs, run] }
+        const fault = attemptHostFault(settled, index)
+        if (fault) {
+          run.accepted = false
+          run.ok = false
+          run.error = String(host.exclude([fault]))
+        } else if (attemptHostOutcome(settled, index) !== 'accepted') {
+          run.accepted = false
+          run.ok = false
+          run.error = 'host evidence inconsistent after settlement'
+        }
+      }
+      // Only a host exclusion is retried; WebDriver may wrap the thrown
+      // error, so the settled host record decides.
+      if (run.host.status !== 'excluded') {
+        if (!run.accepted) {
+          interrupted = true
+          process.exitCode = 1
+        }
+        report.runs.push(run)
       }
       run.lifecycle = {
         status: run.ok ? 'complete' : 'incomplete',
@@ -871,9 +1118,8 @@ try {
           run.cleanup.driverClosed === true &&
           run.cleanup.webviewExited === true,
       }
-      run.stats = summarize(run.samples, seconds)
       writeFileSync(
-        `${output}/${iteration + 1}.json`,
+        `${output}/${run.attempt}.json`,
         JSON.stringify(run, null, 2),
       )
       const columns = [
@@ -888,7 +1134,7 @@ try {
         'footprint',
       ]
       writeFileSync(
-        `${output}/${iteration + 1}.csv`,
+        `${output}/${run.attempt}.csv`,
         [
           columns.join(','),
           ...run.samples.map((r) =>
@@ -896,13 +1142,32 @@ try {
           ),
         ].join('\n'),
       )
-      writeFileSync(`${output}/summary.json`, JSON.stringify(report, null, 2))
+      writeFileSync(`${output}/summary.json`, summary())
       writeFileSync(`${output}/report.md`, markdown(report))
     }
-    console.log(`Run ${iteration + 1}: ${run.ok ? 'passed' : run.error}`)
+    const excluded = Object.values(run.stats).reduce(
+      (sum, s) => sum + s.excluded,
+      0,
+    )
+    if (run.accepted) {
+      status('accepted', {
+        samples: run.samples.length / roles.length,
+        excluded,
+      })
+      console.log(`Run ${run.slot + 1}: passed (attempt ${run.attempt})`)
+      runSlot++
+      count = -1
+    } else if (run.host.status === 'excluded')
+      status('voided', { reason: run.host.reasons.join(','), excluded })
+    else status('failed', { error: run.error })
   }
 } catch (error) {
   report.error = String(error)
+  const last = report.attempts.at(-1)
+  if (last && !last.host) {
+    last.host = host.settle()
+    last.error = String(error)
+  }
   if (!lease)
     report.eligibility.reasons = ['native-measurement-lease-unavailable']
   process.exitCode = 1
@@ -935,14 +1200,17 @@ try {
         : 'incomplete',
     isolation: report.isolation.result.status,
   }
+  if (report.lifecycle.status !== 'complete') process.exitCode = 1
   if (
     lease &&
-    report.runs.every(
-      (run) =>
-        run.cleanup.mainExited === true &&
-        run.cleanup.driverClosed === true &&
-        run.cleanup.webviewExited !== false,
-    ) &&
+    report.attempts
+      .filter((attempt) => attempt.launched)
+      .every(
+        (attempt) =>
+          attempt.cleanup.mainExited === true &&
+          attempt.cleanup.driverClosed === true &&
+          attempt.cleanup.webviewExited !== false,
+      ) &&
     (!display || report.displayCleanup?.helperExited === true)
   ) {
     try {
@@ -953,7 +1221,14 @@ try {
       process.exitCode = 1
     }
   }
-  writeFileSync(`${output}/summary.json`, JSON.stringify(report, null, 2))
+  writeFileSync(`${output}/summary.json`, summary())
   writeFileSync(`${output}/report.md`, markdown(report))
 }
+save(report.lifecycle.status)
+console.error(
+  [
+    `${attemptSummary(report)}; eligibility ${report.eligibility.status}${report.eligibility.reasons.length ? ` (${report.eligibility.reasons.join(', ')})` : ''}`,
+    ...attemptLines(report).map((line) => `  ${line}`),
+  ].join('\n'),
+)
 console.log(`Reports: ${output}`)

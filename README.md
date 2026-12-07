@@ -121,7 +121,7 @@ Output directories must be new and Git ignored; use `target/perf/`. JSON/CSV kee
 raw process samples, observations, phase markers, attribution and cleanup evidence.
 `summary.json` and `report.md` provide distributions by independent run, phase and
 process role. Failed runs exit nonzero and retain their evidence. The explicit
-`webview-replay-v11` schema rejects older reports instead of silently migrating them.
+`webview-replay-v12` schema rejects older reports instead of silently migrating them.
 
 ## Performance Sample Eligibility
 
@@ -134,18 +134,51 @@ resources manually; the tool never automatically reaps it or signals another
 owner. PID reuse may conservatively retain it. This coordinates this runner,
 not arbitrary external experiments or builds.
 
-The fixed policy is recorded before observation: 1000 ms polling, a continuous
-10000 ms quiet window before each app, a 120000 ms maximum wait and zero automatic
-retries. Helper compilation precedes the quiet window. Any observed build process,
-whole-host CPU busy above 25%, one-minute load above 0.5 per logical CPU,
-non-normal native memory pressure, unavailable observation or observation gap above
-1500 ms prevents quiet acceptance. Observer subprocesses have a 1000 ms timeout. The same conditions during startup, warmup,
-phases and recovery exclude the entire command and abort its owned app through
-normal cleanup. No other process is stopped. These conservative capacity limits
-are fixed sample-selection policy, not universal performance thresholds.
+The fixed policy is recorded before observation and written to `host-policy.json`
+(`whole-host-capacity-and-build-presence-v3`):
+
+| Setting | Value |
+| --- | --- |
+| Host poll, observer subprocess timeout | 1000 ms, 1000 ms |
+| Quiet window before each app, maximum wait | 10000 ms continuous, 120000 ms |
+| Contaminating observation | any build process; whole-host CPU busy above 25%; one-minute load above 0.5 per logical CPU; non-normal native memory pressure; unavailable observation; observation gap above 1500 ms |
+| Contamination during startup, readiness and warmup | voids the attempt: no sample exists to exclude |
+| Contamination from the first sample on | excludes the measured samples whose one-second interval it overlaps; the attempt continues |
+| Clean coverage floor, per phase and role | 80% of the seconds, process continuity, at least 3 CPU intervals; a phase long enough for a slope keeps 60 seconds of continuous clean samples |
+| Re-attempts | none unless `--attempts N` is passed; first valid attempt per requested run; host exclusions only |
+
+Helper compilation precedes the quiet window. Any contaminating observation
+prevents quiet acceptance. A contaminated observation covers the interval from
+the previous observation to one second after it: the sample taken during that
+second and the next one (normally two samples per role) enter no statistic, and
+a CPU interval that would cross an excluded sample is dropped. Statistics use
+clean samples only; the slope uses the longest continuous clean run and the
+delta the first and last clean sample. As soon as the coverage floor of a phase
+is out of reach the attempt is abandoned with `host-measurement-coverage-incomplete`.
+The floors are decided once, after an observation still in flight at `hostEnded`
+has landed. An observer that starts no observation for 1500 ms during
+measurement voids the attempt (a slow `ps` that is still running is not
+silence); an observer failure ends the command. Each attempt aborts only its
+owned app through normal cleanup; no other process is stopped. These
+conservative capacity limits are fixed sample-selection policy, not universal
+performance thresholds.
+
+`--attempts N` (default 1, the former zero-retry behaviour) bounds the attempts
+per requested run; an attempt is one quiet-window wait and, once the host is
+quiet, one app launch, so a quiet-window timeout spends an attempt without
+launching. A quiet-window timeout, contamination before the first sample and an
+unreachable coverage floor spend another attempt; each attempt has its own
+120 s quiet budget and fixed duration, so a command lasts at most
+`repeat × attempts × (120 s + run)`. The first valid attempt ends its run slot;
+later attempts are never started for it. A locked console, a window that is
+occluded or outside the active Space, a scene or validity failure, a signal and
+failed cleanup are not retried and end the command with exit 1. A launched
+attempt that failed that way is kept in `runs` with `ok=false`; a failure
+before launch is recorded in `attempts` only. Retries are decided by validity
+only.
 
 Raw cumulative CPU counters, busy percentage, load, pressure and build PID/executable
-observations remain in `host-observations.jsonl` and the report, including excluded
+observations remain in `host-observations.jsonl` and the report, including voided
 attempts. The executable path is read as the final wide `ps` column to avoid macOS truncation.
 A separate PID-to-arguments snapshot identifies Node build tools; command arguments
 are used only in memory and are not stored. CPU/load/pressure describe the whole
@@ -155,11 +188,34 @@ observe every subsecond process. The observer runs during measurement and adds
 fixed overhead; its implementation and policy must remain fixed within A/B.
 
 Lifecycle phase completion and cleanup, isolation validity, performance eligibility,
-and comparison benefit are separate report fields. Partial phases remain incomplete
-when contamination aborts them. An excluded attempt cannot contribute a partial
-benefit comparison or be promoted by adapter-review rationale. The comparator
-revalidates raw observation counters, quiet windows and measurement coverage.
-All attempts remain available; do not choose retries after inspecting benefit.
+and comparison benefit are separate report fields. `attempts[]` lists every
+attempt in launch order with its `host` record (`status`, `reasons` and the
+`contaminations` observed); a voided attempt keeps its partial run fields and its
+attempt-numbered files, an accepted attempt is the run in `runs[]` that carries
+its `attempt` and `slot`. `requestedRuns` and `attemptLimit` record the command.
+Per phase and role, `excluded` counts the samples removed by contamination and
+`longestCleanSeconds` the longest continuous clean run. `eligibility.status` is
+`excluded` when host policy ended the command without the requested runs. An
+excluded attempt cannot contribute a partial benefit comparison or be promoted by
+adapter-review rationale. The comparator recomputes the excluded samples from the
+raw observations, revalidates counters, quiet windows and clean coverage, and
+rejects a report whose voided attempt would have passed its floors. A void
+records the check that failed: a structural fault of the attempt's host evidence
+(for example an unrecorded contamination or an observer silent up to
+`hostEnded`) is named by it and is accepted on that name only. All attempts
+remain available; the harness stops at the first valid one and never inspects
+benefit. Every attempt is exactly one of accepted, voided by host policy or
+failed, including a failure before launch; the three sum to the number of
+attempts in the end-of-command summary and in `report.md`.
+
+Every state change prints one line to stderr (`starting`; `waiting for quiet`
+with console state, load, build-process count, CPU and quiet streak; `quiet
+accepted`; `launched`; `ready`; `phase`; `measuring` every 30 samples;
+`contaminated` with its reason and effect; `phase end`; `voided`, `accepted` or
+`failed`) and atomically rewrites `progress.json` in the output directory.
+Progress reporting is best-effort and never fails a measurement. The command
+ends with one line per attempt on stderr and in `report.md`. stdout keeps
+`Run N: passed` and `Reports:`.
 
 ## Isolation And Visibility
 
@@ -182,8 +238,8 @@ No focus does not mean no visibility: shown stages require `document.hidden=fals
 fresh source data and advancing view output. Traffic additionally requires fresh
 Worker data, advancing Canvas draw timestamps and changed Canvas pixels.
 Topmost placement avoids ordinary-window occlusion; system overlays or another Space
-can still pause WebKit. Such a run fails; do not weaken Canvas assertions to make it
-pass. `caffeinate -di` lasts only for the command and cannot prevent deliberate lock.
+can still pause WebKit. Such a run fails with an explicit occluded/active-Space
+reason and is not retried; do not weaken Canvas assertions to make it pass. `caffeinate -di` lasts only for the command and cannot prevent deliberate lock.
 Hidden stages still require continuous input; traffic also requires Worker data.
 
 ## Traffic Workload
@@ -224,12 +280,14 @@ CPU is cumulative process time converted from Mach ticks; interval percentages u
 adjacent valid samples, with one occupied core equal to 100%. The first difference
 is unavailable. RSS and physical footprint are reported separately in bytes; neither
 is exclusive memory ownership. Reports include CPU mean/P50/P95/peak/seconds,
-RSS and footprint median/P95/peak/delta, sample count
-and time coverage. Memory slope requires at least 60 seconds of continuous samples.
+RSS and footprint median/P95/peak/delta, sample count, excluded sample count and
+time coverage. Memory slope requires at least 60 seconds of continuous clean samples.
 RSS growth is not proof of a leak; process statistics are not function profiles.
 The embedded driver adds a 20 Hz macOS runloop timer and observation overhead.
 
-For A/B, build the candidate separately and alternate independent instances:
+For A/B, build the candidate separately and alternate independent instances.
+`--attempts N` lets each run retry host exclusions (see Performance Sample
+Eligibility); it is omitted here, so these commands make one attempt per run:
 
 ```sh
 node "$harness/build.mjs" --project "$project" --output target/perf/candidate-build
@@ -269,7 +327,10 @@ served by the JavaScript replay adapter with deterministic invoke fixtures. A
 In reports, `worker`, `draw` and `pixelsSha256` hold Canvas/Worker timestamps
 while shown, and receiver time, DOM mutation time and visible-root text hash
 while hidden. Three sockets are shown (traffic, memory, connections count) and
-zero while hidden. No Mihomo plugin IPC is measured.
+zero while hidden. No Mihomo plugin IPC is measured. The scenario requires the
+traffic graph's Worker and Canvas while shown: a Home variant without the graph
+is not measurable as `home` and fails readiness with `replay receiver not ready
+before show` (not retried). It needs its own scenario contract and schema bump.
 
 `traffic/component` retains the existing append → Worker → Canvas scenario and its
 200 ms source period. That period is unrelated to the deferred Logs refresh-window
@@ -304,7 +365,7 @@ and restart check: input must remain unchanged for 2.1 seconds and at least two
 new envelopes plus a content mutation must appear after restart. This checks
 source recovery, not unmount cleanup, allocator release, or retained-heap recovery.
 
-Reports use `webview-replay-v11`; old reports are rejected rather than silently
+Reports use `webview-replay-v12`; old reports are rejected rather than silently
 compared. For traffic, `worker`, `draw`, and `pixelsSha256` retain Worker timestamp,
 Canvas draw timestamp, and Canvas pixel meanings. For Logs/Connections those
 legacy field names respectively contain receiver timestamp, DOM mutation
