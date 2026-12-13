@@ -1459,6 +1459,29 @@ test('a void with complete marks is judged alike by harness and comparator', () 
   }
 })
 
+test('the runner can exclude an attempt after settling its host observations', async () => {
+  const directory = mkdtempSync('/tmp/cvr-host-exclude-')
+  const host = monitorHost(directory)
+  const attempts = []
+  try {
+    await assert.rejects(host.quiet(AbortSignal.abort()), {
+      name: 'AbortError',
+    })
+    const attempt = { host: host.settle() }
+    attempts.push(attempt)
+    const reason = 'host-measurement-coverage-incomplete'
+    assert.equal(
+      host.exclude([reason]).message,
+      `Performance sample excluded: ${reason}`,
+    )
+    assert.equal(attempt.host.status, 'excluded')
+    assert.deepEqual(attempt.host.reasons, [reason])
+  } finally {
+    await host.stop({ attempts, runs: [], requestedRuns: 1 })
+    rmSync(directory, { recursive: true })
+  }
+})
+
 test('progress reporting can never fail a measurement', async () => {
   const directory = mkdtempSync('/tmp/cvr-host-notify-')
   try {

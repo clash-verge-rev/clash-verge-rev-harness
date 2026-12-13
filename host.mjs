@@ -347,6 +347,7 @@ export function monitorHost(output, notify = () => {}) {
   })()
   return {
     evidence,
+    exclude,
     async quiet(signal) {
       stage = 'quiet'
       lastQuiet = null
